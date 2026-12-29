@@ -91,7 +91,7 @@ jobs:
             -bios /usr/share/AAVMF/AAVMF_CODE.fd \
             -drive if=virtio,file=dist/ArchOS-ARM64.qcow2,format=qcow2,snapshot=on \
             -netdev user,id=net0,hostfwd=tcp:127.0.0.1:15900-:5900 \
-            -device virtio-net-pci,netdev=net0 \
+            -device virtio-net-pci,netdev=net0,romfile="" \
             -display none -serial file:dist/boot.log -pidfile qemu.pid -daemonize
           trap 'kill "$(cat qemu.pid)" 2>/dev/null || true' EXIT
 

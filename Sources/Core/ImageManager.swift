@@ -189,8 +189,11 @@ final class ImageManager: NSObject, ObservableObject {
         let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
         defer { dstBuffer.deallocate() }
 
-        var dummy = UInt8(0)
-        var stream = compression_stream(dst_ptr: dstBuffer, dst_size: bufferSize, src_ptr: &dummy, src_size: 0, state: nil)
+        let dummy = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        dummy.pointee = 0
+        defer { dummy.deallocate() }
+        let dummyPtr = UnsafePointer(dummy)
+        var stream = compression_stream(dst_ptr: dstBuffer, dst_size: bufferSize, src_ptr: dummyPtr, src_size: 0, state: nil)
         guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA) == COMPRESSION_STATUS_OK else {
             throw NSError(domain: "ArchOS.Compression", code: 1, userInfo: [NSLocalizedDescriptionKey: "LZMA decoder init failed"])
         }
@@ -206,7 +209,7 @@ final class ImageManager: NSObject, ObservableObject {
             let flags = isEOF ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
 
             let done: Bool = try chunk.withUnsafeBytes { rawBuf in
-                stream.src_ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress ?? &dummy
+                stream.src_ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress ?? dummyPtr
                 stream.src_size = chunk.count
 
                 while true {
