@@ -78,6 +78,8 @@ echo "[5/8] Provisioning verified aarch64 packages & ArchGlass Desktop Vibes..."
 chroot "${MNT}" "/usr/bin/${QEMU_USER_NAME}" /bin/bash -euxo pipefail -c '
   sed -i "s/^CheckSpace/#CheckSpace/" /etc/pacman.conf
   sed -i "s/^#ParallelDownloads.*/ParallelDownloads = 4/" /etc/pacman.conf
+  sed -i "s/^DownloadUser/#DownloadUser/" /etc/pacman.conf
+  grep -q "^DisableSandbox" /etc/pacman.conf || sed -i "/^\[options\]/a DisableSandbox" /etc/pacman.conf
   echo "Server = http://mirror.archlinuxarm.org/\$arch/\$repo" > /etc/pacman.d/mirrorlist
 
   pacman-key --init
