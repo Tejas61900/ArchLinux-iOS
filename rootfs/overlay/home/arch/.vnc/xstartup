@@ -1,0 +1,47 @@
+#!/bin/sh
+unset SESSION_MANAGER
+unset DBUS_SESSION_BUS_ADDRESS
+export GTK_THEME="catppuccin-mocha-sky-standard+default"
+export XDG_CURRENT_DESKTOP=XFCE
+
+ARCHGLASS_LOG="/tmp/archglass-xstartup.log"
+SERIAL_DEV="/dev/ttyAMA0"
+
+log_startup() {
+  printf '[ARCHGLASS-STARTUP] %s\n' "$1" >> "$ARCHGLASS_LOG"
+  if [ -w "$SERIAL_DEV" ]; then
+    printf '[ARCHGLASS-STARTUP] %s\n' "$1" > "$SERIAL_DEV" 2>/dev/null || true
+  fi
+}
+
+xsetroot -solid "#0f111a"
+command -v dbus-launch >/dev/null 2>&1 && eval "$(dbus-launch --sh-syntax --exit-with-session)"
+
+for bin in xfwm4 polybar plank; do
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    log_startup "ERROR missing binary: $bin"
+  elif ldd "$(command -v "$bin")" 2>&1 | grep -q 'not found'; then
+    log_startup "ERROR missing shared library for $bin"
+  else
+    log_startup "OK ldd clean: $bin"
+  fi
+done
+
+command -v vncconfig >/dev/null 2>&1 && vncconfig -nowin &
+pipewire >/dev/null 2>&1 &
+sleep 0.3
+wireplumber >/dev/null 2>&1 &
+pipewire-pulse >/dev/null 2>&1 &
+
+[ -f /usr/share/backgrounds/archglass.png ] && feh --bg-fill /usr/share/backgrounds/archglass.png &
+xfconf-query -c xfwm4 -p /general/use_compositing -s false 2>/dev/null || true
+picom --backend xrender --no-vsync -b >> "$ARCHGLASS_LOG" 2>&1 || true
+
+polybar -c /home/arch/.config/polybar/config.ini archglass >> "$ARCHGLASS_LOG" 2>&1 &
+log_startup "STARTED polybar (pid=$!)"
+
+plank >> "$ARCHGLASS_LOG" 2>&1 &
+log_startup "STARTED plank (pid=$!)"
+
+log_startup "STARTING startxfce4 (xfwm4)"
+exec startxfce4 >> "$ARCHGLASS_LOG" 2>&1

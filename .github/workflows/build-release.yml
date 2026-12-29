@@ -1,0 +1,227 @@
+name: ArchOS-iOS Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  lint-and-audit:
+    name: Gate 1 — Lint & Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck & yamllint
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck yamllint
+      - name: ShellCheck rootfs & overlay scripts
+        run: shellcheck -S warning rootfs/*.sh rootfs/overlay/usr/local/bin/*
+      - name: Validate workflow YAML
+        run: yamllint -d relaxed .github/workflows/
+      - name: Zero-placeholder & secret hygiene audit
+        run: |
+          if grep -rnE '\b(TODO|FIXME|TBD|PLACEHOLDER|XXX)\b|ghp_|github_pat_'             --include='*.swift' --include='*.c' --include='*.h' --include='*.sh' --include='*.yml'             --exclude-dir='.git' --exclude-dir='docs' --exclude='build-release.yml' .; then
+            echo "::error::Unresolved marker or secret token detected"
+            exit 1
+          fi
+
+  build-image:
+    name: Gate 2 — Build ArchOS-ARM64.qcow2.xz & Desktop Smoke Test
+    needs: lint-and-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          if [[ "$VERSION" != v* ]]; then VERSION="v0.2.0-alpha-${GITHUB_SHA::7}"; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Arch Linux ARM tarball
+        uses: actions/cache@v4
+        with:
+          path: .cache/arch-rootfs
+          key: archarm-rootfs-v0.2-${{ hashFiles('rootfs/build-archos-arm64.sh') }}
+          restore-keys: |
+            archarm-rootfs-v0.2-
+
+      - name: Install QEMU & Arch image tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             qemu-system-arm qemu-efi-aarch64 qemu-user-static qemu-utils             binfmt-support libarchive-tools parted dosfstools e2fsprogs             xz-utils jq curl unzip netcat-openbsd
+
+      - name: Register aarch64 binfmt
+        run: sudo update-binfmts --enable qemu-aarch64
+
+      - name: Build ArchOS-ARM64.qcow2
+        run: |
+          mkdir -p .cache/arch-rootfs
+          sudo ARCH_TARBALL_PATH=".cache/arch-rootfs/ArchLinuxARM-aarch64-latest.tar.gz"             bash rootfs/build-archos-arm64.sh dist/ArchOS-ARM64.qcow2
+
+      - name: Headless QEMU boot & TigerVNC + ArchGlass Desktop smoke test
+        run: |
+          set -euo pipefail
+          qemu-system-aarch64             -machine virt -cpu max -smp 2 -m 2048             -bios /usr/share/AAVMF/AAVMF_CODE.fd             -drive if=virtio,file=dist/ArchOS-ARM64.qcow2,format=qcow2,snapshot=on             -netdev user,id=net0,hostfwd=tcp:127.0.0.1:15900-:5900             -device virtio-net-pci,netdev=net0             -display none -serial file:dist/boot.log -pidfile qemu.pid -daemonize
+          trap 'kill "$(cat qemu.pid)" 2>/dev/null || true' EXIT
+
+          RFB_OK=0
+          for i in $(seq 1 300); do
+            if nc -z 127.0.0.1 15900; then
+              BANNER=$(timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/15900; head -c 12 <&3' || true)
+              if [[ "$BANNER" =~ ^RFB\ 003\. ]]; then
+                echo "RFB PASS at ${i}s — TigerVNC responded: $BANNER"
+                RFB_OK=1
+                break
+              fi
+            fi
+            sleep 1
+          done
+
+          if [[ "$RFB_OK" -ne 1 ]]; then
+            echo "::error::TigerVNC did not respond within 300s"
+            tail -n 80 dist/boot.log || true
+            exit 1
+          fi
+
+          DESKTOP_OK=0
+          for j in $(seq 1 30); do
+            if grep -q '\[ARCHGLASS-STARTUP\] STARTING startxfce4' dist/boot.log 2>/dev/null; then
+              DESKTOP_OK=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [[ "$DESKTOP_OK" -ne 1 ]]; then
+            echo "::error::ArchGlass X11 startup markers missing from dist/boot.log"
+            tail -n 80 dist/boot.log || true
+            exit 1
+          fi
+
+          for component in xfwm4 polybar plank; do
+            if ! grep -q "\[ARCHGLASS-STARTUP\] OK ldd clean: ${component}" dist/boot.log; then
+              echo "::error::Missing or broken shared libraries for ${component}"
+              exit 1
+            fi
+          done
+
+          echo "GATE 2 PASS — RFB banner + xfwm4/polybar/plank clean"
+
+      - name: Compress to .xz (LZMA2 for Apple COMPRESSION_LZMA)
+        run: xz -6 --format=xz --check=crc64 -k -c dist/ArchOS-ARM64.qcow2 > dist/ArchOS-ARM64.qcow2.xz
+
+      - name: Enforce GitHub Releases < 2 GiB single-file limit
+        run: |
+          SIZE=$(stat -c%s dist/ArchOS-ARM64.qcow2.xz)
+          MAX=$((2 * 1024 * 1024 * 1024))
+          test "$SIZE" -lt "$MAX"
+
+      - name: Generate SHA256SUMS.txt & manifest.json
+        run: |
+          RAW_SHA=$(sha256sum dist/ArchOS-ARM64.qcow2 | awk '{print $1}')
+          XZ_SHA=$(sha256sum dist/ArchOS-ARM64.qcow2.xz | awk '{print $1}')
+          RAW_BYTES=$(stat -c%s dist/ArchOS-ARM64.qcow2)
+          XZ_BYTES=$(stat -c%s dist/ArchOS-ARM64.qcow2.xz)
+
+          {
+            echo "$RAW_SHA  ArchOS-ARM64.qcow2"
+            echo "$XZ_SHA  ArchOS-ARM64.qcow2.xz"
+          } > dist/SHA256SUMS.txt
+
+          jq -n             --arg version "${{ steps.meta.outputs.version }}"             --arg file "ArchOS-ARM64.qcow2.xz"             --arg codec "xz"             --arg csha "$XZ_SHA"             --arg usha "$RAW_SHA"             --argjson cbytes "$XZ_BYTES"             --argjson ubytes "$RAW_BYTES"             '{
+              schemaVersion: 1,
+              version: $version,
+              imageFile: $file,
+              compression: $codec,
+              compressedSizeBytes: $cbytes,
+              uncompressedSizeBytes: $ubytes,
+              compressedSha256: $csha,
+              uncompressedSha256: $usha,
+              builtAt: (now | todateiso8601)
+            }' > dist/manifest.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archos-image
+          path: |
+            dist/ArchOS-ARM64.qcow2.xz
+            dist/SHA256SUMS.txt
+            dist/manifest.json
+          retention-days: 7
+
+  build-ios:
+    name: Gate 3 — Build Unsigned ArchOS-iOS.ipa (macos-15)
+    needs: lint-and-audit
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 16.4
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate ArchOS.xcodeproj
+        run: xcodegen generate
+
+      - name: Inject GITHUB_REPOSITORY into Config/Info.plist (ArchOSReleaseRepo)
+        run: |
+          /usr/libexec/PlistBuddy -c "Delete :ArchOSReleaseRepo" Config/Info.plist 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :ArchOSReleaseRepo string ${GITHUB_REPOSITORY}" Config/Info.plist
+          if /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:NSAllowsArbitraryLoads" Config/Info.plist 2>/dev/null | grep -qi "true"; then
+            echo "::error::NSAllowsArbitraryLoads must be false"
+            exit 1
+          fi
+
+      - name: Build unsigned Release iOS app
+        run: |
+          xcodebuild             -project ArchOS.xcodeproj             -scheme ArchOS             -configuration Release             -sdk iphoneos             -destination 'generic/platform=iOS'             -derivedDataPath build/DerivedData             CODE_SIGNING_ALLOWED=NO             CODE_SIGNING_REQUIRED=NO             CODE_SIGN_IDENTITY=""             AD_HOC_CODE_SIGNING_ALLOWED=NO             clean build
+
+      - name: Package Payload/ArchOS.app into ArchOS-iOS.ipa
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/ArchOS.app dist/Payload/
+          (cd dist && zip -r -9 ArchOS-iOS.ipa Payload)
+          (cd dist && shasum -a 256 ArchOS-iOS.ipa > IPA-SHA256.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archos-ipa
+          path: |
+            dist/ArchOS-iOS.ipa
+            dist/IPA-SHA256.txt
+          retention-days: 14
+
+  publish-release:
+    name: Gate 4 — Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-image, build-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: archos-image
+          path: dist/
+      - uses: actions/download-artifact@v4
+        with:
+          name: archos-ipa
+          path: dist/
+      - name: Merge checksums & upload Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat dist/IPA-SHA256.txt >> dist/SHA256SUMS.txt
+          rm -f dist/IPA-SHA256.txt
+          gh release view "${{ github.ref_name }}" >/dev/null 2>&1 ||             gh release create "${{ github.ref_name }}" --prerelease --title "ArchOS-iOS ${{ github.ref_name }}" --generate-notes
+          gh release upload "${{ github.ref_name }}"             dist/ArchOS-iOS.ipa             dist/ArchOS-ARM64.qcow2.xz             dist/manifest.json             dist/SHA256SUMS.txt             --clobber

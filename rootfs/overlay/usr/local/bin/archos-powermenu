@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+choice=$(printf "Lock\nReboot\nShutdown\n" | rofi -dmenu -p "ArchGlass Power" -theme /home/arch/.config/rofi/archglass.rasi || true)
+case "${choice}" in
+  Lock) xset s activate ;;
+  Reboot) systemctl reboot ;;
+  Shutdown) systemctl poweroff ;;
+  *) exit 0 ;;
+esac

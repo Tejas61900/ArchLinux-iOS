@@ -1,0 +1,17 @@
+[Unit]
+Description=ArchGlass TigerVNC Xvnc Desktop Session
+After=systemd-user-sessions.service network.target
+
+[Service]
+Type=simple
+User=arch
+Environment=HOME=/home/arch
+Environment=DISPLAY=:0
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/usr/bin/Xvnc :0 -geometry 1280x720 -depth 24 -rfbport 5900 -localhost no -SecurityTypes None -AcceptSetDesktopSize=1 -SendCutText=1 -AcceptCutText=1 -SendPrimary=1 -SetPrimary=1 -MaxCutText=1048576 -AlwaysShared=1 -desktop ArchOS-iOS
+ExecStartPost=/bin/sh -c 'sleep 1; exec su - arch -c "DISPLAY=:0 /home/arch/.vnc/xstartup &"'
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

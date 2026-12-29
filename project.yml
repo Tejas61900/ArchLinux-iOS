@@ -1,0 +1,91 @@
+name: ArchOS
+options:
+  bundleIdPrefix: dev.archos
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
+    SWIFT_VERSION: "5.10"
+    ENABLE_BITCODE: NO
+    DEAD_CODE_STRIPPING: YES
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    ARCHS: arm64
+    VALID_ARCHS: arm64
+
+targets:
+  ArchOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.archos.ios
+        PRODUCT_NAME: ArchOS
+        INFOPLIST_FILE: Config/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/ArchOS.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/JIT/JITBridge.h
+        OTHER_LDFLAGS:
+          - "-ObjC"
+          - "-lc++"
+          - "-lz"
+          - "-liconv"
+          - "-lresolv"
+    info:
+      path: Config/Info.plist
+      properties:
+        CFBundleDisplayName: ArchOS
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        ArchOSReleaseRepo: ""
+        UILaunchScreen: {}
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UIRequiresFullScreen: false
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.archos.ios.jit
+            CFBundleURLSchemes:
+              - archos
+        NSUserActivityTypes:
+          - dev.archos.ios.jit-ready
+          - dev.archos.ios.boot-archglass
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: false
+          NSAllowsLocalNetworking: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        LSApplicationQueriesSchemes:
+          - stikdebug
+        NSLocalNetworkUsageDescription: "ArchOS uses the local network to communicate with StikDebug Remote Pairing for JIT acceleration and local VM bridges."
+        NSBonjourServices:
+          - "_remotepairing._tcp"
+    entitlements:
+      path: Config/ArchOS.entitlements
+      properties:
+        get-task-allow: true
+        com.apple.developer.kernel.increased-memory-limit: true
+        com.apple.developer.kernel.extended-virtual-addressing: true
+
+schemes:
+  ArchOS:
+    build:
+      targets:
+        ArchOS: all
+    run:
+      config: Debug
+    archive:
+      config: Release

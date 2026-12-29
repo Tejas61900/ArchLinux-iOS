@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+MOUNT_POINT="/home/arch/iOS-Files"
+mkdir -p "${MOUNT_POINT}"
+
+if ! mountpoint -q "${MOUNT_POINT}"; then
+  if rclone listremotes 2>/dev/null | grep -qx 'ios:'; then
+    rclone mount ios: "${MOUNT_POINT}"       --daemon       --vfs-cache-mode writes       --dir-cache-time 5s       --poll-interval 15s
+    sleep 0.5
+  fi
+fi
+exec thunar "${MOUNT_POINT}"
