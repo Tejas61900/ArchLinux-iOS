@@ -10,8 +10,9 @@ Environment=DISPLAY=:0
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 StandardOutput=journal+console
 StandardError=journal+console
+ExecStartPre=+/bin/sh -c 'install -d -m 0700 -o arch -g arch /run/user/1000'
 ExecStart=/usr/bin/Xvnc :0 -geometry 1280x720 -depth 24 -rfbport 5900 -localhost no -SecurityTypes None -AcceptSetDesktopSize=1 -SendCutText=1 -AcceptCutText=1 -SendPrimary=1 -SetPrimary=1 -MaxCutText=1048576 -AlwaysShared=1 -desktop ArchOS-iOS
-ExecStartPost=/bin/sh -c 'sleep 2; DISPLAY=:0 /home/arch/.vnc/xstartup &'
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 60); do [ -S /tmp/.X11-unix/X0 ] && break; sleep 1; done; DISPLAY=:0 /home/arch/.vnc/xstartup &'
 Restart=on-failure
 RestartSec=2
 

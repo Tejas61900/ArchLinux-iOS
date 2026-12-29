@@ -30,6 +30,16 @@ final class AppCoordinator: ObservableObject {
         jitManager.refreshStatus()
         jetsam.refreshPlan()
         hardwareInput = HardwareInputBridge(rfb: rfbClient)
+        Publishers.MergeMany(
+            jitManager.objectWillChange,
+            jetsam.objectWillChange,
+            imageManager.objectWillChange,
+            qemuLauncher.objectWillChange,
+            telemetry.objectWillChange
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _ in self?.objectWillChange.send() }
+        .store(in: &cancellables)
     }
 
     func requestJITAndAutoBoot() {

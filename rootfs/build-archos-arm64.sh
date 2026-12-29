@@ -142,6 +142,7 @@ ENTRY
 
   id alarm >/dev/null 2>&1 && userdel -r alarm
   useradd -m -G wheel,audio,video -s /usr/bin/zsh arch
+  mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/arch
   passwd -l root
   passwd -d arch
   echo "%wheel ALL=(ALL:ALL) ALL" > /etc/sudoers.d/10-wheel
