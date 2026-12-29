@@ -124,7 +124,9 @@ final class AppCoordinator: ObservableObject {
                     try await self.rfbClient.connect(host: "127.0.0.1", port: 5900)
                     await MainActor.run { self.isRFBConnected = true }
                     // Stay attached until RFB disconnects
-                    while !Task.isCancelled && (await self.rfbClient.isConnected) {
+                    while !Task.isCancelled {
+                        let connected = await self.rfbClient.isConnected
+                        if !connected { break }
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
                     }
                     await MainActor.run { self.isRFBConnected = false }
