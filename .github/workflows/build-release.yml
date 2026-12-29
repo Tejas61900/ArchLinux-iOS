@@ -78,9 +78,10 @@ jobs:
 
       - name: Build ArchOS-ARM64.qcow2
         run: |
-          mkdir -p .cache/arch-rootfs
+          mkdir -p .cache/arch-rootfs dist
           sudo ARCH_TARBALL_PATH=".cache/arch-rootfs/ArchLinuxARM-aarch64-latest.tar.gz" \
             bash rootfs/build-archos-arm64.sh dist/ArchOS-ARM64.qcow2
+          sudo chown -R "$(id -u):$(id -g)" dist .cache/arch-rootfs
 
       - name: Headless QEMU boot & TigerVNC + ArchGlass Desktop smoke test
         run: |

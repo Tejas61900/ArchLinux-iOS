@@ -8,6 +8,7 @@ ARCHGLASS_LOG="/tmp/archglass-xstartup.log"
 SERIAL_DEV="/dev/ttyAMA0"
 
 log_startup() {
+  printf '[ARCHGLASS-STARTUP] %s\n' "$1"
   printf '[ARCHGLASS-STARTUP] %s\n' "$1" >> "$ARCHGLASS_LOG"
   if [ -w "$SERIAL_DEV" ]; then
     printf '[ARCHGLASS-STARTUP] %s\n' "$1" > "$SERIAL_DEV" 2>/dev/null || true
