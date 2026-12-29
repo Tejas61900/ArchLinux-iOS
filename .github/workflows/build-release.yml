@@ -9,6 +9,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -26,7 +30,9 @@ jobs:
         run: yamllint -d relaxed .github/workflows/
       - name: Zero-placeholder & secret hygiene audit
         run: |
-          if grep -rnE '\b(TODO|FIXME|TBD|PLACEHOLDER|XXX)\b|ghp_|github_pat_'             --include='*.swift' --include='*.c' --include='*.h' --include='*.sh' --include='*.yml'             --exclude-dir='.git' --exclude-dir='docs' --exclude='build-release.yml' .; then
+          if grep -rnE '\b(TODO|FIXME|TBD|PLACEHOLDER|XXX)\b|ghp_|github_pat_' \
+            --include='*.swift' --include='*.c' --include='*.h' --include='*.sh' --include='*.yml' \
+            --exclude-dir='.git' --exclude-dir='docs' --exclude='build-release.yml' .; then
             echo "::error::Unresolved marker or secret token detected"
             exit 1
           fi
@@ -57,20 +63,35 @@ jobs:
       - name: Install QEMU & Arch image tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends             qemu-system-arm qemu-efi-aarch64 qemu-user-static qemu-utils             binfmt-support libarchive-tools parted dosfstools e2fsprogs             xz-utils jq curl unzip netcat-openbsd
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-arm qemu-efi-aarch64 qemu-user qemu-user-binfmt qemu-utils \
+            libarchive-tools parted dosfstools e2fsprogs \
+            xz-utils jq curl unzip netcat-openbsd
 
       - name: Register aarch64 binfmt
-        run: sudo update-binfmts --enable qemu-aarch64
+        run: |
+          sudo systemctl restart systemd-binfmt || true
+          if command -v update-binfmts >/dev/null 2>&1; then
+            sudo update-binfmts --enable qemu-aarch64 || true
+          fi
+          ls -la /proc/sys/fs/binfmt_misc/ || true
 
       - name: Build ArchOS-ARM64.qcow2
         run: |
           mkdir -p .cache/arch-rootfs
-          sudo ARCH_TARBALL_PATH=".cache/arch-rootfs/ArchLinuxARM-aarch64-latest.tar.gz"             bash rootfs/build-archos-arm64.sh dist/ArchOS-ARM64.qcow2
+          sudo ARCH_TARBALL_PATH=".cache/arch-rootfs/ArchLinuxARM-aarch64-latest.tar.gz" \
+            bash rootfs/build-archos-arm64.sh dist/ArchOS-ARM64.qcow2
 
       - name: Headless QEMU boot & TigerVNC + ArchGlass Desktop smoke test
         run: |
           set -euo pipefail
-          qemu-system-aarch64             -machine virt -cpu max -smp 2 -m 2048             -bios /usr/share/AAVMF/AAVMF_CODE.fd             -drive if=virtio,file=dist/ArchOS-ARM64.qcow2,format=qcow2,snapshot=on             -netdev user,id=net0,hostfwd=tcp:127.0.0.1:15900-:5900             -device virtio-net-pci,netdev=net0             -display none -serial file:dist/boot.log -pidfile qemu.pid -daemonize
+          qemu-system-aarch64 \
+            -machine virt -cpu max -smp 2 -m 2048 \
+            -bios /usr/share/AAVMF/AAVMF_CODE.fd \
+            -drive if=virtio,file=dist/ArchOS-ARM64.qcow2,format=qcow2,snapshot=on \
+            -netdev user,id=net0,hostfwd=tcp:127.0.0.1:15900-:5900 \
+            -device virtio-net-pci,netdev=net0 \
+            -display none -serial file:dist/boot.log -pidfile qemu.pid -daemonize
           trap 'kill "$(cat qemu.pid)" 2>/dev/null || true' EXIT
 
           RFB_OK=0
@@ -137,7 +158,15 @@ jobs:
             echo "$XZ_SHA  ArchOS-ARM64.qcow2.xz"
           } > dist/SHA256SUMS.txt
 
-          jq -n             --arg version "${{ steps.meta.outputs.version }}"             --arg file "ArchOS-ARM64.qcow2.xz"             --arg codec "xz"             --arg csha "$XZ_SHA"             --arg usha "$RAW_SHA"             --argjson cbytes "$XZ_BYTES"             --argjson ubytes "$RAW_BYTES"             '{
+          jq -n \
+            --arg version "${{ steps.meta.outputs.version }}" \
+            --arg file "ArchOS-ARM64.qcow2.xz" \
+            --arg codec "xz" \
+            --arg csha "$XZ_SHA" \
+            --arg usha "$RAW_SHA" \
+            --argjson cbytes "$XZ_BYTES" \
+            --argjson ubytes "$RAW_BYTES" \
+            '{
               schemaVersion: 1,
               version: $version,
               imageFile: $file,
@@ -159,15 +188,19 @@ jobs:
           retention-days: 7
 
   build-ios:
-    name: Gate 3 — Build Unsigned ArchOS-iOS.ipa (macos-15)
+    name: Gate 3 — Build Unsigned ArchOS-iOS.ipa (macos-latest)
     needs: lint-and-audit
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select Xcode 16.4
-        run: sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+      - name: Select Xcode
+        run: |
+          if [ -d "/Applications/Xcode_16.4.app/Contents/Developer" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          fi
+          xcodebuild -version
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -186,7 +219,18 @@ jobs:
 
       - name: Build unsigned Release iOS app
         run: |
-          xcodebuild             -project ArchOS.xcodeproj             -scheme ArchOS             -configuration Release             -sdk iphoneos             -destination 'generic/platform=iOS'             -derivedDataPath build/DerivedData             CODE_SIGNING_ALLOWED=NO             CODE_SIGNING_REQUIRED=NO             CODE_SIGN_IDENTITY=""             AD_HOC_CODE_SIGNING_ALLOWED=NO             clean build
+          xcodebuild \
+            -project ArchOS.xcodeproj \
+            -scheme ArchOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            clean build
 
       - name: Package Payload/ArchOS.app into ArchOS-iOS.ipa
         run: |
@@ -223,5 +267,11 @@ jobs:
         run: |
           cat dist/IPA-SHA256.txt >> dist/SHA256SUMS.txt
           rm -f dist/IPA-SHA256.txt
-          gh release view "${{ github.ref_name }}" >/dev/null 2>&1 ||             gh release create "${{ github.ref_name }}" --prerelease --title "ArchOS-iOS ${{ github.ref_name }}" --generate-notes
-          gh release upload "${{ github.ref_name }}"             dist/ArchOS-iOS.ipa             dist/ArchOS-ARM64.qcow2.xz             dist/manifest.json             dist/SHA256SUMS.txt             --clobber
+          gh release view "${{ github.ref_name }}" >/dev/null 2>&1 || \
+            gh release create "${{ github.ref_name }}" --prerelease --title "ArchOS-iOS ${{ github.ref_name }}" --generate-notes
+          gh release upload "${{ github.ref_name }}" \
+            dist/ArchOS-iOS.ipa \
+            dist/ArchOS-ARM64.qcow2.xz \
+            dist/manifest.json \
+            dist/SHA256SUMS.txt \
+            --clobber

@@ -10,6 +10,16 @@ ALARM_URL="http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz"
 MNT="/mnt/archos"
 DISK_SIZE="16G"
 
+if [ -x /usr/bin/qemu-aarch64-static ]; then
+  QEMU_USER_BIN="/usr/bin/qemu-aarch64-static"
+elif [ -x /usr/bin/qemu-aarch64 ]; then
+  QEMU_USER_BIN="/usr/bin/qemu-aarch64"
+else
+  echo "ERROR: Neither /usr/bin/qemu-aarch64-static nor /usr/bin/qemu-aarch64 found" >&2
+  exit 1
+fi
+QEMU_USER_NAME="$(basename "${QEMU_USER_BIN}")"
+
 mkdir -p "$(dirname "${OUT_QCOW2}")" dist "${MNT}"
 
 if [ ! -f "${TARBALL}" ]; then
@@ -49,8 +59,8 @@ echo "[3/8] Extracting Arch Linux ARM rootfs with bsdtar..."
 bsdtar -xpf "${TARBALL}" -C "${MNT}"
 sync
 
-echo "[4/8] Preparing QEMU user-static chroot..."
-cp /usr/bin/qemu-aarch64-static "${MNT}/usr/bin/"
+echo "[4/8] Preparing QEMU user chroot (${QEMU_USER_BIN})..."
+cp "${QEMU_USER_BIN}" "${MNT}/usr/bin/${QEMU_USER_NAME}"
 mount --bind /dev "${MNT}/dev"
 mount --bind /dev/pts "${MNT}/dev/pts"
 mount -t proc proc "${MNT}/proc"
@@ -65,7 +75,7 @@ LABEL=EFI     /boot  vfat  defaults,noatime,umask=0077  0 2
 EOF
 
 echo "[5/8] Provisioning verified aarch64 packages & ArchGlass Desktop Vibes..."
-chroot "${MNT}" /usr/bin/qemu-aarch64-static /bin/bash -euxo pipefail -c '
+chroot "${MNT}" "/usr/bin/${QEMU_USER_NAME}" /bin/bash -euxo pipefail -c '
   sed -i "s/^CheckSpace/#CheckSpace/" /etc/pacman.conf
   sed -i "s/^#ParallelDownloads.*/ParallelDownloads = 4/" /etc/pacman.conf
   echo "Server = http://mirror.archlinuxarm.org/\$arch/\$repo" > /etc/pacman.d/mirrorlist
@@ -75,16 +85,28 @@ chroot "${MNT}" /usr/bin/qemu-aarch64-static /bin/bash -euxo pipefail -c '
   pacman -Syu --noconfirm
 
   # 100% official Arch Linux ARM aarch64 packages (zero AUR!)
-  pacman -S --noconfirm --needed     base sudo openssh curl unzip jq git ca-certificates     zram-generator     xorg-xinit xorg-xrandr xorg-xrdb xorg-xsetroot dbus     xfce4-session xfwm4 thunar xfce4-terminal xfce4-notifyd     polybar plank rofi picom feh librsvg tigervnc xclip     netsurf btop neovim     papirus-icon-theme ttf-jetbrains-mono-nerd     zsh starship fastfetch     pipewire pipewire-pulse wireplumber pamixer     rclone fuse3
+  pacman -S --noconfirm --needed \
+    base sudo openssh curl unzip jq git ca-certificates \
+    zram-generator \
+    xorg-xinit xorg-xrandr xorg-xrdb xorg-xsetroot dbus \
+    xfce4-session xfwm4 thunar xfce4-terminal xfce4-notifyd \
+    polybar plank rofi picom feh librsvg tigervnc xclip \
+    netsurf btop neovim \
+    papirus-icon-theme ttf-jetbrains-mono-nerd \
+    zsh starship fastfetch \
+    pipewire pipewire-pulse wireplumber pamixer \
+    rclone fuse3
 
   # Prune extra font weights (232 MiB -> ~18 MiB)
-  find /usr/share/fonts/TTF -name "JetBrainsMonoNerdFont*"     ! -name "*Regular*" ! -name "*Bold*" ! -name "*Italic*" -delete || true
+  find /usr/share/fonts/TTF -name "JetBrainsMonoNerdFont*" \
+    ! -name "*Regular*" ! -name "*Bold*" ! -name "*Italic*" -delete || true
   find /usr/share/fonts/TTF -name "JetBrainsMonoNLNerdFont*" -delete || true
   fc-cache -f || true
 
   # Install Catppuccin Mocha GTK3 theme directly from GitHub Releases (AUR-free)
   mkdir -p /usr/share/themes
-  curl -fsSL -o /tmp/catppuccin-mocha.zip     "https://github.com/catppuccin/gtk/releases/download/v1.0.3/catppuccin-mocha-sky-standard+default.zip"
+  curl -fsSL -o /tmp/catppuccin-mocha.zip \
+    "https://github.com/catppuccin/gtk/releases/download/v1.0.3/catppuccin-mocha-sky-standard+default.zip"
   unzip -q /tmp/catppuccin-mocha.zip -d /usr/share/themes/
   rm -f /tmp/catppuccin-mocha.zip
 
@@ -143,17 +165,20 @@ ZRAM
 echo "[6/8] Installing ArchGlass dotfiles, Plank dock, Rofi power menu, and rendering wallpaper PNG..."
 cp -a rootfs/overlay/* "${MNT}/"
 ln -sf /run/systemd/resolve/stub-resolv.conf "${MNT}/etc/resolv.conf"
-chmod +x "${MNT}/home/arch/.vnc/xstartup"   "${MNT}/usr/local/bin/archos-powermenu"   "${MNT}/usr/local/bin/archos-open-ios-files"
+chmod +x "${MNT}/home/arch/.vnc/xstartup" \
+  "${MNT}/usr/local/bin/archos-powermenu" \
+  "${MNT}/usr/local/bin/archos-open-ios-files"
 
-chroot "${MNT}" /usr/bin/qemu-aarch64-static /bin/bash -euxo pipefail -c '
+chroot "${MNT}" "/usr/bin/${QEMU_USER_NAME}" /bin/bash -euxo pipefail -c '
   mkdir -p /usr/share/backgrounds
-  rsvg-convert -w 1920 -h 1080 /home/arch/.config/archglass/wallpaper.svg     -o /usr/share/backgrounds/archglass.png
+  rsvg-convert -w 1920 -h 1080 /home/arch/.config/archglass/wallpaper.svg \
+    -o /usr/share/backgrounds/archglass.png
   chown -R arch:arch /home/arch
   systemctl enable archglass-vnc.service
 '
 
 echo "[7/8] Cleaning up chroot helper and zeroing free blocks..."
-rm -f "${MNT}/usr/bin/qemu-aarch64-static"
+rm -f "${MNT}/usr/bin/${QEMU_USER_NAME}"
 dd if=/dev/zero of="${MNT}/zero.fill" bs=1M status=none || true
 rm -f "${MNT}/zero.fill"
 sync
