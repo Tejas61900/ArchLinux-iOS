@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <os/proc.h>
 
 bool archos_is_cs_debugged(void);
 bool archos_is_txm_present(void);

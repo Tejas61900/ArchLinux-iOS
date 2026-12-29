@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
+import Combine
 import SwiftUI
 
 @MainActor
@@ -21,6 +22,7 @@ final class AppCoordinator: ObservableObject {
     let audioBridge = AudioBridge()
     let filesBridge = FilesWebDAVBridge()
     private var hardwareInput: HardwareInputBridge?
+    private var cancellables: Set<AnyCancellable> = []
     private let pendingTimestampKey = "archos.pendingAutoBootTimestamp"
     private let autoBootTTL: TimeInterval = 120
 
@@ -70,7 +72,7 @@ final class AppCoordinator: ObservableObject {
             portForwards: portForwards
         )
 
-        filesBridge.start(port: 8080)
+        filesBridge.start(port: 18080)
         jetsam.startMonitoring { [weak self] in
             await self?.qemuLauncher.pause()
         }

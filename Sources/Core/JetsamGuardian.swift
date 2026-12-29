@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
+import Combine
+import Darwin
 import UIKit
-import os.proc
 
 enum MemoryTier: Int {
     case gb4 = 4

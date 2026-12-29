@@ -12,7 +12,7 @@ final class FilesWebDAVBridge {
         try? FileManager.default.createDirectory(at: sharedDirURL, withIntermediateDirectories: true)
     }
 
-    func start(port: UInt16 = 8080) {
+    func start(port: UInt16 = 18080) {
         guard listener == nil, let nwPort = NWEndpoint.Port(rawValue: port) else { return }
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: nwPort)
@@ -40,10 +40,13 @@ final class FilesWebDAVBridge {
             let parts = firstLine.split(separator: " ")
             let method = parts.first.map(String.init) ?? "GET"
             let rawPath = parts.count > 1 ? String(parts[1]) : "/"
-            let cleanName = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let pathOnly = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
+            let decoded = pathOnly.removingPercentEncoding ?? pathOnly
+            let cleanName = decoded.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let base = self.sharedDirURL.standardizedFileURL.path
             let target = self.sharedDirURL.appendingPathComponent(cleanName).standardizedFileURL
 
-            guard target.path.hasPrefix(self.sharedDirURL.standardizedFileURL.path) else {
+            guard target.path == base || target.path.hasPrefix(base + "/") else {
                 self.sendResponse(conn, status: "403 Forbidden", body: Data())
                 return
             }

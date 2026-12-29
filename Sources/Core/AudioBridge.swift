@@ -7,22 +7,26 @@ final class AudioBridge {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private var connection: NWConnection?
-    private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 2, interleaved: true)!
+    private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 2, interleaved: true)
     private var isRunning = false
+    private var remainder = Data()
 
     func start(host: String = "127.0.0.1", port: UInt16 = 4714) {
-        guard !isRunning else { return }
+        guard !isRunning, let format, let nwPort = NWEndpoint.Port(rawValue: port) else { return }
         isRunning = true
+        remainder.removeAll(keepingCapacity: true)
 
         try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
 
-        engine.attach(player)
+        if player.engine == nil {
+            engine.attach(player)
+        }
         engine.connect(player, to: engine.mainMixerNode, format: format)
         try? engine.start()
         player.play()
 
-        let conn = NWConnection(host: .init(host), port: .init(rawValue: port)!, using: .tcp)
+        let conn = NWConnection(host: .init(host), port: nwPort, using: .tcp)
         self.connection = conn
         conn.stateUpdateHandler = { [weak self] state in
             if case .ready = state {
@@ -54,13 +58,18 @@ final class AudioBridge {
     }
 
     private func schedulePCM(_ data: Data) {
-        let frameCount = UInt32(data.count / 4)
+        guard let format else { return }
+        var combined = remainder
+        combined.append(data)
+        let usable = (combined.count / 4) * 4
+        remainder = Data(combined.dropFirst(usable))
+        let frameCount = UInt32(usable / 4)
         guard frameCount > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { return }
         buffer.frameLength = frameCount
         if let channelData = buffer.int16ChannelData {
-            data.withUnsafeBytes { raw in
+            combined.withUnsafeBytes { raw in
                 if let base = raw.baseAddress {
-                    memcpy(channelData[0], base, Int(frameCount) * 4)
+                    memcpy(channelData[0], base, usable)
                 }
             }
             player.scheduleBuffer(buffer, completionHandler: nil)

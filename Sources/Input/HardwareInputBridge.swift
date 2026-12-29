@@ -40,15 +40,17 @@ final class HardwareInputBridge {
     private var cursorX: Double = 640
     private var cursorY: Double = 360
     private var buttonMask: UInt8 = 0
-    private var observers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
     init(rfb: RFBClient) {
         self.rfb = rfb
         let kbObs = NotificationCenter.default.addObserver(forName: .GCKeyboardDidConnect, object: nil, queue: .main) { [weak self] note in
-            if let kb = note.object as? GCKeyboard { self?.bind(kb) }
+            guard let kb = note.object as? GCKeyboard else { return }
+            Task { @MainActor [weak self] in self?.bind(kb) }
         }
         let mouseObs = NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] note in
-            if let mouse = note.object as? GCMouse { self?.bind(mouse) }
+            guard let mouse = note.object as? GCMouse else { return }
+            Task { @MainActor [weak self] in self?.bind(mouse) }
         }
         observers = [kbObs, mouseObs]
         if let kb = GCKeyboard.coalesced { bind(kb) }
@@ -61,31 +63,37 @@ final class HardwareInputBridge {
 
     private func bind(_ keyboard: GCKeyboard) {
         keyboard.keyboardInput?.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
-            guard let self, let sym = X11Keysym.fromHID(keyCode) else { return }
-            Task { try? await self.rfb.sendKey(keysym: sym, down: pressed) }
+            guard let sym = X11Keysym.fromHID(keyCode) else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                try? await self.rfb.sendKey(keysym: sym, down: pressed)
+            }
         }
     }
 
     private func bind(_ mouse: GCMouse) {
         guard let input = mouse.mouseInput else { return }
         input.mouseMovedHandler = { [weak self] _, dx, dy in
-            guard let self else { return }
-            self.cursorX = max(0, min(self.cursorX + Double(dx), 1919))
-            self.cursorY = max(0, min(self.cursorY - Double(dy), 1079))
-            let x = UInt16(self.cursorX), y = UInt16(self.cursorY)
-            Task { try? await self.rfb.sendPointer(x: x, y: y, buttonMask: self.buttonMask) }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.cursorX = max(0, min(self.cursorX + Double(dx), 1919))
+                self.cursorY = max(0, min(self.cursorY - Double(dy), 1079))
+                let x = UInt16(self.cursorX), y = UInt16(self.cursorY)
+                try? await self.rfb.sendPointer(x: x, y: y, buttonMask: self.buttonMask)
+            }
         }
         input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
-            self?.updateButton(bit: 0x01, pressed: pressed)
+            Task { @MainActor [weak self] in self?.updateButton(bit: 0x01, pressed: pressed) }
         }
         input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            self?.updateButton(bit: 0x04, pressed: pressed)
+            Task { @MainActor [weak self] in self?.updateButton(bit: 0x04, pressed: pressed) }
         }
         input.scroll.valueChangedHandler = { [weak self] _, _, yVal in
-            guard let self, abs(yVal) > 0.2 else { return }
+            guard abs(yVal) > 0.2 else { return }
             let wheelBit: UInt8 = yVal > 0 ? 0x08 : 0x10
-            let x = UInt16(self.cursorX), y = UInt16(self.cursorY)
-            Task {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let x = UInt16(self.cursorX), y = UInt16(self.cursorY)
                 try? await self.rfb.sendPointer(x: x, y: y, buttonMask: self.buttonMask | wheelBit)
                 try? await self.rfb.sendPointer(x: x, y: y, buttonMask: self.buttonMask)
             }

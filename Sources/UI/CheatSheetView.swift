@@ -38,7 +38,7 @@ struct CheatSheetView: View {
             .navigationTitle("ArchGlass Gestures")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") { dismiss() }
                 }
             }

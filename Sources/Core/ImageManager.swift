@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
+import Combine
 import CryptoKit
 import Compression
 
@@ -322,10 +323,13 @@ extension ImageManager: URLSessionDownloadDelegate {
 
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error = error as NSError? else { return }
-        if let resume = error.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
-            Task { @MainActor in
+        let resume = error.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        Task { @MainActor in
+            if let resume {
                 try? resume.write(to: self.resumeDataURL, options: .atomic)
                 self.phase = .failed("Download paused: \(error.localizedDescription)")
+            } else {
+                self.phase = .failed("Download failed: \(error.localizedDescription)")
             }
         }
     }

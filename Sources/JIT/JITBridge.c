@@ -23,11 +23,13 @@ bool archos_is_txm_present(void) {
     if (env != NULL) {
         return env[0] == '1';
     }
-    glob_t g;
+    glob_t g = {0};
     int rc = glob("/System/Volumes/Preboot/*/usr/standalone/firmware/FUD/Ap,TrustedExecutionMonitor.img4",
                   0, NULL, &g);
     bool found = (rc == 0 && g.gl_pathc > 0);
-    globfree(&g);
+    if (rc == 0 || rc == GLOB_ABORTED) {
+        globfree(&g);
+    }
     return found;
 }
 
