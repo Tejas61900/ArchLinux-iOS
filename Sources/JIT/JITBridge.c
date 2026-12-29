@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "JITBridge.h"
-#include <unistd.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 #include <glob.h>
 #include <sys/types.h>
 
@@ -9,6 +14,7 @@
 #define CS_DEBUGGED   0x10000000
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+extern char **environ;
 
 bool archos_is_cs_debugged(void) {
     uint32_t flags = 0;
@@ -57,3 +63,137 @@ void *archos_txm_prepare_region(void *addr, size_t size) {
 
 void archos_txm_detach(void) {}
 #endif
+
+// MARK: - Dynamic QEMU Launcher (UTM qemu-aarch64-softmmu.framework)
+
+typedef int (*archos_qemu_init_fn)(int argc, const char *argv[], const char *envp[]);
+typedef int (*archos_qemu_main_loop_fn)(void);
+typedef void (*archos_qemu_cleanup_fn)(void);
+
+typedef struct {
+    void *dl_handle;
+    archos_qemu_init_fn qemu_init;
+    archos_qemu_main_loop_fn qemu_main_loop;
+    archos_qemu_cleanup_fn qemu_cleanup;
+    int argc;
+    char **argv;
+} archos_qemu_ctx_t;
+
+static atomic_bool g_qemu_running = false;
+
+static void archos_free_ctx(archos_qemu_ctx_t *ctx) {
+    if (!ctx) return;
+    if (ctx->argv) {
+        for (int i = 0; i < ctx->argc; i++) {
+            free(ctx->argv[i]);
+        }
+        free(ctx->argv);
+    }
+    free(ctx);
+}
+
+static void *archos_qemu_thread_main(void *opaque) {
+    archos_qemu_ctx_t *ctx = (archos_qemu_ctx_t *)opaque;
+    if (ctx && ctx->qemu_init && ctx->qemu_main_loop && ctx->qemu_cleanup) {
+        int rc = ctx->qemu_init(ctx->argc, (const char **)ctx->argv, (const char **)environ);
+        if (rc == 0) {
+            ctx->qemu_main_loop();
+            ctx->qemu_cleanup();
+        }
+    }
+    atomic_store(&g_qemu_running, false);
+    archos_free_ctx(ctx);
+    return NULL;
+}
+
+bool archos_qemu_is_running(void) {
+    return atomic_load(&g_qemu_running);
+}
+
+bool archos_qemu_start(const char *framework_path,
+                       int argc,
+                       const char *const *argv,
+                       char *err_buf,
+                       size_t err_buf_len) {
+    if (err_buf && err_buf_len > 0) {
+        err_buf[0] = '\0';
+    }
+    if (!framework_path || argc <= 0 || !argv) {
+        if (err_buf && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len, "Invalid QEMU launch arguments.");
+        }
+        return false;
+    }
+
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_qemu_running, &expected, true)) {
+        if (err_buf && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len, "QEMU instance is already running.");
+        }
+        return false;
+    }
+
+    void *handle = dlopen(framework_path, RTLD_LOCAL);
+    if (!handle) {
+        const char *dle = dlerror();
+        if (err_buf && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len, "dlopen failed: %s", dle ? dle : "unknown error");
+        }
+        atomic_store(&g_qemu_running, false);
+        return false;
+    }
+
+    archos_qemu_init_fn init_fn = (archos_qemu_init_fn)dlsym(handle, "qemu_init");
+    archos_qemu_main_loop_fn loop_fn = (archos_qemu_main_loop_fn)dlsym(handle, "qemu_main_loop");
+    archos_qemu_cleanup_fn cleanup_fn = (archos_qemu_cleanup_fn)dlsym(handle, "qemu_cleanup");
+    if (!init_fn || !loop_fn || !cleanup_fn) {
+        if (err_buf && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len, "Missing QEMU entry symbols (qemu_init/qemu_main_loop/qemu_cleanup).");
+        }
+        dlclose(handle);
+        atomic_store(&g_qemu_running, false);
+        return false;
+    }
+
+    archos_qemu_ctx_t *ctx = (archos_qemu_ctx_t *)calloc(1, sizeof(archos_qemu_ctx_t));
+    if (!ctx) {
+        dlclose(handle);
+        atomic_store(&g_qemu_running, false);
+        return false;
+    }
+    ctx->dl_handle = handle;
+    ctx->qemu_init = init_fn;
+    ctx->qemu_main_loop = loop_fn;
+    ctx->qemu_cleanup = cleanup_fn;
+    ctx->argc = argc;
+    ctx->argv = (char **)calloc((size_t)argc + 1, sizeof(char *));
+    if (!ctx->argv) {
+        archos_free_ctx(ctx);
+        dlclose(handle);
+        atomic_store(&g_qemu_running, false);
+        return false;
+    }
+    for (int i = 0; i < argc; i++) {
+        ctx->argv[i] = strdup(argv[i] ? argv[i] : "");
+    }
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 16 * 1024 * 1024);
+
+    pthread_t tid;
+    int prc = pthread_create(&tid, &attr, archos_qemu_thread_main, ctx);
+    pthread_attr_destroy(&attr);
+    if (prc != 0) {
+        if (err_buf && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len, "pthread_create failed (%d).", prc);
+        }
+        archos_free_ctx(ctx);
+        dlclose(handle);
+        atomic_store(&g_qemu_running, false);
+        return false;
+    }
+
+    return true;
+}

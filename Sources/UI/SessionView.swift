@@ -18,6 +18,35 @@ struct SessionView: View {
             }
             .ignoresSafeArea()
 
+            if let frame = coordinator.currentFrame {
+                Image(decorative: frame, scale: 1.0)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .scaleEffect(zoomScale)
+                    .offset(panOffset)
+                    .ignoresSafeArea()
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(ArchGlassTheme.archCyan)
+                        Text(coordinator.isRFBConnected ? "Waiting for ArchGlass first frame..." : "Booting Arch Linux ARM — waiting for TigerVNC (:5900)...")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white)
+                    }
+                    ForEach(Array(coordinator.qemuLauncher.consoleTail.suffix(12).enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(14)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(ArchGlassTheme.borderStroke, lineWidth: 1))
+                .padding(.horizontal, 16)
+            }
+
             VStack(spacing: 8) {
                 if showHUD {
                     topHUDPill

@@ -143,18 +143,16 @@ final class ImageManager: NSObject, ObservableObject {
     }
 
     func verifyImageBeforeBoot() async -> Bool {
-        guard let manifest = verifiedManifest,
-              FileManager.default.fileExists(atPath: diskImageURL.path) else {
+        // Full SHA-256 verification runs once at install time before verified-manifest.json is written.
+        // Because Linux writes to the qcow2 disk after first boot, re-hashing on subsequent boots
+        // would always mismatch; verify manifest presence and non-empty qcow2 file instead.
+        guard verifiedManifest != nil,
+              FileManager.default.fileExists(atPath: diskImageURL.path),
+              let size = try? diskImageURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 1_048_576 else {
             return false
         }
-        do {
-            let actual = try await Task.detached(priority: .userInitiated) { [url = diskImageURL] in
-                try Self.sha256(of: url) { _ in }
-            }.value
-            return actual.lowercased() == manifest.uncompressedSha256.lowercased()
-        } catch {
-            return false
-        }
+        return true
     }
 
     nonisolated static func sha256(of fileURL: URL, onProgress: (Double) -> Void) throws -> String {

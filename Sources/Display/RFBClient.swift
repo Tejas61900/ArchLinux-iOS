@@ -2,6 +2,7 @@
 import Foundation
 import Network
 import UIKit
+import CoreGraphics
 
 actor RFBClient {
     enum Encoding: Int32 {
@@ -14,35 +15,101 @@ actor RFBClient {
         case extendedDesktopSize = -308
     }
 
+    enum RFBError: Error {
+        case notConnected
+        case connectionClosed
+        case protocolError(String)
+    }
+
     private var connection: NWConnection?
+    private var readBuffer = Data()
+    private var receiveTask: Task<Void, Never>?
+    private var framebuffer = Data()
+    private var frameCallback: (@Sendable (CGImage, Int, Int) -> Void)?
+
     private(set) var framebufferWidth: Int = 1280
     private(set) var framebufferHeight: Int = 720
     private(set) var supportsExtendedDesktopSize = true
     private(set) var isConnected = false
 
+    func setFrameHandler(_ handler: (@Sendable (CGImage, Int, Int) -> Void)?) {
+        self.frameCallback = handler
+    }
+
     func connect(host: String = "127.0.0.1", port: UInt16 = 5900) async throws {
+        disconnect()
         let params = NWParameters.tcp
         if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true
+            tcp.connectionTimeout = 5
         }
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
         let conn = NWConnection(host: .init(host), port: nwPort, using: params)
         self.connection = conn
-        conn.start(queue: .global(qos: .userInteractive))
-        try await sendVersionHandshake()
+
+        try await waitUntilReady(conn)
+
+        // 1. ProtocolVersion handshake (12 bytes)
+        let serverVersion = try await readExact(12)
+        guard let versionStr = String(data: serverVersion, encoding: .ascii),
+              versionStr.hasPrefix("RFB ") else {
+            throw RFBError.protocolError("Invalid RFB banner")
+        }
+        try await send(Array("RFB 003.008\n".utf8))
+
+        // 2. Security handshake (RFB 3.8: count + types; pick type 1 = None)
+        let secCountData = try await readExact(1)
+        let secCount = Int(secCountData[0])
+        if secCount == 0 {
+            throw RFBError.protocolError("Server offered 0 security types")
+        }
+        let secTypes = try await readExact(secCount)
+        guard secTypes.contains(1) else {
+            throw RFBError.protocolError("VNC server requires unsupported auth")
+        }
+        try await send([1])
+
+        let secResult = try await readExact(4)
+        if readUInt32(secResult, offset: 0) != 0 {
+            throw RFBError.protocolError("VNC security handshake rejected")
+        }
+
+        // 3. ClientInit (shared = 1)
+        try await send([1])
+
+        // 4. ServerInit (2B w + 2B h + 16B pixelFormat + 4B nameLen + name)
+        let initHdr = try await readExact(24)
+        let w = Int(readUInt16(initHdr, offset: 0))
+        let h = Int(readUInt16(initHdr, offset: 2))
+        let nameLen = Int(readUInt32(initHdr, offset: 20))
+        if nameLen > 0 {
+            _ = try await readExact(nameLen)
+        }
+        resizeFramebuffer(width: max(1, w), height: max(1, h))
+
+        // 5. Pixel format (BGRA8888 LE) + Encodings (Raw + CopyRect + Resize)
         try await sendSetPixelFormatBGRA8()
-        try await sendSetEncodings([.zrle, .tight, .copyRect, .raw, .extendedDesktopSize, .desktopSize, .cursor])
-        try await requestFramebufferUpdate(incremental: false)
+        try await sendSetEncodings([.copyRect, .raw, .extendedDesktopSize, .desktopSize])
         isConnected = true
+        try await requestFramebufferUpdate(incremental: false)
+
+        // 6. Start background frame decoder loop
+        receiveTask = Task { [weak self] in
+            await self?.runReceiveLoop()
+        }
     }
 
     func disconnect() {
+        receiveTask?.cancel()
+        receiveTask = nil
         isConnected = false
+        readBuffer.removeAll(keepingCapacity: false)
         connection?.cancel()
         connection = nil
     }
 
     func sendKey(keysym: UInt32, down: Bool) async throws {
+        guard isConnected else { return }
         let pkt: [UInt8] = [
             4, down ? 1 : 0, 0, 0,
             UInt8((keysym >> 24) & 0xFF),
@@ -54,6 +121,7 @@ actor RFBClient {
     }
 
     func sendPointer(x: UInt16, y: UInt16, buttonMask: UInt8) async throws {
+        guard isConnected else { return }
         let pkt: [UInt8] = [
             5, buttonMask,
             UInt8((x >> 8) & 0xFF), UInt8(x & 0xFF),
@@ -63,6 +131,7 @@ actor RFBClient {
     }
 
     func sendClientCutText(_ text: String) async throws {
+        guard isConnected else { return }
         let payload = Array(text.utf8)
         let len = UInt32(payload.count)
         var pkt: [UInt8] = [
@@ -77,11 +146,9 @@ actor RFBClient {
     }
 
     func sendSetDesktopSize(width: UInt16, height: UInt16) async throws {
-        guard supportsExtendedDesktopSize else { return }
+        guard isConnected, supportsExtendedDesktopSize else { return }
         let w = max(640, width & ~1)
         let h = max(480, height & ~1)
-        framebufferWidth = Int(w)
-        framebufferHeight = Int(h)
         let pkt: [UInt8] = [
             251, 0,
             UInt8(w >> 8), UInt8(w & 0xFF),
@@ -97,8 +164,9 @@ actor RFBClient {
     }
 
     func requestFramebufferUpdate(incremental: Bool) async throws {
-        let w = UInt16(framebufferWidth)
-        let h = UInt16(framebufferHeight)
+        guard isConnected else { return }
+        let w = UInt16(min(65535, framebufferWidth))
+        let h = UInt16(min(65535, framebufferHeight))
         let pkt: [UInt8] = [
             3, incremental ? 1 : 0,
             0, 0, 0, 0,
@@ -108,8 +176,208 @@ actor RFBClient {
         try await send(pkt)
     }
 
-    private func sendVersionHandshake() async throws {
-        try await send(Array("RFB 003.008\n".utf8))
+    // MARK: - Receive Loop
+
+    private func runReceiveLoop() async {
+        while !Task.isCancelled && isConnected {
+            do {
+                let msgType = (try await readExact(1))[0]
+                switch msgType {
+                case 0: // FramebufferUpdate
+                    let hdr = try await readExact(3)
+                    let rectCount = Int(readUInt16(hdr, offset: 1))
+                    var dirty = false
+                    for _ in 0..<rectCount {
+                        let rh = try await readExact(12)
+                        let rx = Int(readUInt16(rh, offset: 0))
+                        let ry = Int(readUInt16(rh, offset: 2))
+                        let rw = Int(readUInt16(rh, offset: 4))
+                        let rhgt = Int(readUInt16(rh, offset: 6))
+                        let enc = Int32(bitPattern: readUInt32(rh, offset: 8))
+
+                        switch enc {
+                        case Encoding.raw.rawValue:
+                            let byteCount = rw * rhgt * 4
+                            let pixels = try await readExact(byteCount)
+                            blitRaw(pixels: pixels, x: rx, y: ry, w: rw, h: rhgt)
+                            dirty = true
+                        case Encoding.copyRect.rawValue:
+                            let src = try await readExact(4)
+                            let sx = Int(readUInt16(src, offset: 0))
+                            let sy = Int(readUInt16(src, offset: 2))
+                            copyRect(srcX: sx, srcY: sy, dstX: rx, dstY: ry, w: rw, h: rhgt)
+                            dirty = true
+                        case Encoding.desktopSize.rawValue:
+                            resizeFramebuffer(width: max(1, rw), height: max(1, rhgt))
+                        case Encoding.extendedDesktopSize.rawValue:
+                            let extHdr = try await readExact(4)
+                            let numScreens = Int(extHdr[0])
+                            if numScreens > 0 {
+                                _ = try await readExact(numScreens * 16)
+                            }
+                            resizeFramebuffer(width: max(1, rw), height: max(1, rhgt))
+                        default:
+                            throw RFBError.protocolError("Unsupported encoding \(enc)")
+                        }
+                    }
+                    if dirty, let img = makeCGImage() {
+                        frameCallback?(img, framebufferWidth, framebufferHeight)
+                    }
+                    try await requestFramebufferUpdate(incremental: true)
+
+                case 1: // SetColourMapEntries
+                    let hdr = try await readExact(5)
+                    let numColors = Int(readUInt16(hdr, offset: 3))
+                    if numColors > 0 { _ = try await readExact(numColors * 6) }
+
+                case 2: // Bell
+                    break
+
+                case 3: // ServerCutText
+                    let hdr = try await readExact(7)
+                    let len = Int(readUInt32(hdr, offset: 3))
+                    if len > 0 {
+                        let textData = try await readExact(len)
+                        if let text = String(data: textData, encoding: .utf8) ?? String(data: textData, encoding: .isoLatin1) {
+                            await MainActor.run { UIPasteboard.general.string = text }
+                        }
+                    }
+
+                default:
+                    throw RFBError.protocolError("Unknown RFB server message \(msgType)")
+                }
+            } catch {
+                isConnected = false
+                break
+            }
+        }
+    }
+
+    private func resizeFramebuffer(width: Int, height: Int) {
+        framebufferWidth = width
+        framebufferHeight = height
+        framebuffer = Data(count: width * height * 4)
+    }
+
+    private func blitRaw(pixels: Data, x: Int, y: Int, w: Int, h: Int) {
+        guard w > 0, h > 0, x >= 0, y >= 0,
+              x + w <= framebufferWidth, y + h <= framebufferHeight else { return }
+        let stride = framebufferWidth * 4
+        let rowBytes = w * 4
+        framebuffer.withUnsafeMutableBytes { dstRaw in
+            pixels.withUnsafeBytes { srcRaw in
+                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
+                for row in 0..<h {
+                    let dstOffset = (y + row) * stride + x * 4
+                    let srcOffset = row * rowBytes
+                    memcpy(dstBase.advanced(by: dstOffset), srcBase.advanced(by: srcOffset), rowBytes)
+                }
+            }
+        }
+    }
+
+    private func copyRect(srcX: Int, srcY: Int, dstX: Int, dstY: Int, w: Int, h: Int) {
+        guard w > 0, h > 0,
+              srcX >= 0, srcY >= 0, srcX + w <= framebufferWidth, srcY + h <= framebufferHeight,
+              dstX >= 0, dstY >= 0, dstX + w <= framebufferWidth, dstY + h <= framebufferHeight else { return }
+        let stride = framebufferWidth * 4
+        let rowBytes = w * 4
+        var temp = Data(count: rowBytes * h)
+        framebuffer.withUnsafeBytes { srcRaw in
+            temp.withUnsafeMutableBytes { tmpRaw in
+                guard let srcBase = srcRaw.baseAddress, let tmpBase = tmpRaw.baseAddress else { return }
+                for row in 0..<h {
+                    memcpy(tmpBase.advanced(by: row * rowBytes),
+                           srcBase.advanced(by: (srcY + row) * stride + srcX * 4),
+                           rowBytes)
+                }
+            }
+        }
+        blitRaw(pixels: temp, x: dstX, y: dstY, w: w, h: h)
+    }
+
+    private func makeCGImage() -> CGImage? {
+        let width = framebufferWidth
+        let height = framebufferHeight
+        guard width > 0, height > 0, framebuffer.count == width * height * 4 else { return nil }
+        guard let provider = CGDataProvider(data: framebuffer as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    // MARK: - Wire Helpers
+
+    private func waitUntilReady(_ conn: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            var resumed = false
+            conn.stateUpdateHandler = { state in
+                guard !resumed else { return }
+                switch state {
+                case .ready:
+                    resumed = true
+                    conn.stateUpdateHandler = nil
+                    cont.resume()
+                case .failed(let err):
+                    resumed = true
+                    conn.stateUpdateHandler = nil
+                    cont.resume(throwing: err)
+                case .cancelled:
+                    resumed = true
+                    conn.stateUpdateHandler = nil
+                    cont.resume(throwing: RFBError.connectionClosed)
+                default:
+                    break
+                }
+            }
+            conn.start(queue: .global(qos: .userInteractive))
+        }
+    }
+
+    private func readExact(_ count: Int) async throws -> Data {
+        while readBuffer.count < count {
+            guard let conn = connection else { throw RFBError.notConnected }
+            let chunk: Data = try await withCheckedThrowingContinuation { cont in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
+                    if let err {
+                        cont.resume(throwing: err)
+                    } else if let data, !data.isEmpty {
+                        cont.resume(returning: data)
+                    } else if isComplete {
+                        cont.resume(throwing: RFBError.connectionClosed)
+                    } else {
+                        cont.resume(returning: Data())
+                    }
+                }
+            }
+            if chunk.isEmpty { throw RFBError.connectionClosed }
+            readBuffer.append(chunk)
+        }
+        let result = Data(readBuffer.prefix(count))
+        readBuffer.removeFirst(count)
+        return result
+    }
+
+    private func readUInt16(_ data: Data, offset: Int) -> UInt16 {
+        (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+    }
+
+    private func readUInt32(_ data: Data, offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 24) |
+        (UInt32(data[offset + 1]) << 16) |
+        (UInt32(data[offset + 2]) << 8) |
+        UInt32(data[offset + 3])
     }
 
     private func sendSetPixelFormatBGRA8() async throws {
@@ -137,7 +405,7 @@ actor RFBClient {
     }
 
     private func send(_ bytes: [UInt8]) async throws {
-        guard let conn = connection else { return }
+        guard let conn = connection else { throw RFBError.notConnected }
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             conn.send(content: Data(bytes), completion: .contentProcessed { err in
                 if let err { cont.resume(throwing: err) } else { cont.resume() }

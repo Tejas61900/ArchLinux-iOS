@@ -65,7 +65,7 @@ struct VMConfig: Equatable {
 
         return [
             "qemu-system-aarch64",
-            "-L", shareDir.path,
+            "-L", shareDir.appendingPathComponent("qemu").path,
             "-machine", "virt,highmem=on",
             "-cpu", "max,pauth-impdef=on",
             "-smp", "\(vcpuCount)",
@@ -79,7 +79,7 @@ struct VMConfig: Equatable {
             "-device", "virtio-gpu-pci,xres=\(displayWidth),yres=\(displayHeight)",
             "-display", "none",
             "-netdev", netdev,
-            "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56",
+            "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,romfile=\"\"",
             "-device", "virtio-keyboard-pci",
             "-device", "virtio-tablet-pci",
             "-device", "virtio-rng-pci",

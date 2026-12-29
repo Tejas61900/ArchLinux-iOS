@@ -2,6 +2,7 @@
 import Foundation
 import Combine
 import SwiftUI
+import CoreGraphics
 
 @MainActor
 final class AppCoordinator: ObservableObject {
@@ -12,6 +13,8 @@ final class AppCoordinator: ObservableObject {
     @Published var inputMode: DesktopInputMode = .trackpad
     @Published var portForwards: [PortForwardRule] = PortForwardRule.defaults
     @Published var releaseSource: ReleaseSourceConfig = ReleaseSourceConfig.defaultFromBundle()
+    @Published var currentFrame: CGImage?
+    @Published var isRFBConnected: Bool = false
 
     let jitManager = JITManager()
     let jetsam = JetsamGuardian()
@@ -22,6 +25,7 @@ final class AppCoordinator: ObservableObject {
     let audioBridge = AudioBridge()
     let filesBridge = FilesWebDAVBridge()
     private var hardwareInput: HardwareInputBridge?
+    private var rfbConnectTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
     private let pendingTimestampKey = "archos.pendingAutoBootTimestamp"
     private let autoBootTTL: TimeInterval = 120
@@ -93,7 +97,43 @@ final class AppCoordinator: ObservableObject {
 
         try? await qemuLauncher.start(config: config, shareDir: Bundle.main.bundleURL)
         isBootingSplash = false
+        if case .error = qemuLauncher.state {
+            return
+        }
         isInSession = true
+        startRFBConnectLoop()
+    }
+
+    private func startRFBConnectLoop() {
+        rfbConnectTask?.cancel()
+        isRFBConnected = false
+        currentFrame = nil
+
+        rfbConnectTask = Task { [weak self] in
+            guard let self else { return }
+            await self.rfbClient.setFrameHandler { [weak self] image, width, height in
+                Task { @MainActor [weak self] in
+                    self?.currentFrame = image
+                    self?.telemetry.recordFrame(latencyMs: 16)
+                    self?.telemetry.updateResolution(width: width, height: height, scalingMode: self?.displayMode.shortLabel ?? "1080p")
+                }
+            }
+
+            while !Task.isCancelled {
+                do {
+                    try await self.rfbClient.connect(host: "127.0.0.1", port: 5900)
+                    await MainActor.run { self.isRFBConnected = true }
+                    // Stay attached until RFB disconnects
+                    while !Task.isCancelled && (await self.rfbClient.isConnected) {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    }
+                    await MainActor.run { self.isRFBConnected = false }
+                } catch {
+                    // TigerVNC still booting inside Arch Linux; retry shortly
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+            }
+        }
     }
 
     func handleScenePhaseChange(_ phase: ScenePhase) {
@@ -117,6 +157,10 @@ final class AppCoordinator: ObservableObject {
     }
 
     func shutdownVM() async {
+        rfbConnectTask?.cancel()
+        rfbConnectTask = nil
+        isRFBConnected = false
+        currentFrame = nil
         audioBridge.stop()
         filesBridge.stop()
         telemetry.stop()

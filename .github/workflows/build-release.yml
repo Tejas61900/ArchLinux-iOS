@@ -87,7 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           qemu-system-aarch64 \
-            -machine virt -cpu max -smp 2 -m 2048 \
+            -machine virt -cpu cortex-a72 -smp 2 -m 2048 \
             -bios /usr/share/AAVMF/AAVMF_CODE.fd \
             -drive if=virtio,file=dist/ArchOS-ARM64.qcow2,format=qcow2,snapshot=on \
             -netdev user,id=net0,hostfwd=tcp:127.0.0.1:15900-:5900 \
@@ -96,14 +96,20 @@ jobs:
           trap 'kill "$(cat qemu.pid)" 2>/dev/null || true' EXIT
 
           RFB_OK=0
-          for i in $(seq 1 300); do
-            if nc -z 127.0.0.1 15900; then
-              BANNER=$(timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/15900; head -c 12 <&3' || true)
-              if [[ "$BANNER" =~ ^RFB\ 003\. ]]; then
-                echo "RFB PASS at ${i}s — TigerVNC responded: $BANNER"
-                RFB_OK=1
-                break
-              fi
+          START_TS=$SECONDS
+          DEADLINE=$((SECONDS + 300))
+          NEXT_LOG=$((SECONDS + 15))
+          while [ "$SECONDS" -lt "$DEADLINE" ]; do
+            BANNER=$(timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/15900; head -c 12 <&3' 2>/dev/null || true)
+            if [[ "$BANNER" =~ ^RFB\ 003\. ]]; then
+              echo "RFB PASS at $((SECONDS - START_TS))s — TigerVNC responded: $BANNER"
+              RFB_OK=1
+              break
+            fi
+            if [ "$SECONDS" -ge "$NEXT_LOG" ]; then
+              LAST_LINE=$(tail -n 1 dist/boot.log 2>/dev/null | tr -d '\r' || true)
+              echo "[+$((SECONDS - START_TS))s] Waiting for RFB... serial: ${LAST_LINE:-<empty>}"
+              NEXT_LOG=$((SECONDS + 15))
             fi
             sleep 1
           done
@@ -204,7 +210,7 @@ jobs:
           xcodebuild -version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
 
       - name: Generate ArchOS.xcodeproj
         run: xcodegen generate
@@ -233,11 +239,67 @@ jobs:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             clean build
 
+      - name: Bundle UTM prebuilt QEMU aarch64 runtime & EDK2 firmware
+        run: |
+          set -euo pipefail
+          UTM_VERSION="v5.0.9-2"
+          UTM_URL="https://github.com/utmapp/UTM/releases/download/${UTM_VERSION}/UTM.ipa"
+          mkdir -p /tmp/utm-extract dist/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/ArchOS.app dist/Payload/
+          curl -fsSL -o /tmp/UTM.ipa "${UTM_URL}"
+          unzip -q /tmp/UTM.ipa "Payload/UTM.app/Frameworks/*" "Payload/UTM.app/qemu/edk2-aarch64-code.fd" "Payload/UTM.app/qemu/edk2-arm-vars.fd" "Payload/UTM.app/qemu/efi-virtio.rom" -d /tmp/utm-extract
+
+          python3 - << 'PYEOF'
+          import os, re, shutil, subprocess
+          from pathlib import Path
+
+          utm_fw_dir = Path("/tmp/utm-extract/Payload/UTM.app/Frameworks")
+          dst_fw_dir = Path("dist/Payload/ArchOS.app/Frameworks")
+          dst_fw_dir.mkdir(parents=True, exist_ok=True)
+
+          # Walk transitive @rpath/*.framework dependencies starting from qemu-aarch64-softmmu.framework
+          queue = ["qemu-aarch64-softmmu.framework"]
+          visited = set()
+          while queue:
+              fw = queue.pop(0)
+              if fw in visited:
+                  continue
+              src_fw = utm_fw_dir / fw
+              if not src_fw.exists():
+                  continue
+              visited.add(fw)
+              dst_fw = dst_fw_dir / fw
+              if dst_fw.exists():
+                  shutil.rmtree(dst_fw)
+              shutil.copytree(src_fw, dst_fw, symlinks=True)
+
+              # Inspect Mach-O binary inside framework for @rpath dependencies
+              bin_name = fw[:-len(".framework")]
+              bin_path = dst_fw / bin_name
+              if bin_path.exists():
+                  out = subprocess.check_output(["otool", "-L", str(bin_path)], text=True)
+                  for line in out.splitlines()[1:]:
+                      m = re.search(r"@rpath/([^/]+\.framework)/", line)
+                      if m and m.group(1) not in visited:
+                          queue.append(m.group(1))
+                  subprocess.run(["codesign", "--remove-signature", str(bin_path)], check=False)
+              sig_dir = dst_fw / "_CodeSignature"
+              if sig_dir.exists():
+                  shutil.rmtree(sig_dir)
+
+          print(f"Bundled {len(visited)} frameworks:", sorted(visited))
+          PYEOF
+
+          mkdir -p dist/Payload/ArchOS.app/edk2 dist/Payload/ArchOS.app/qemu
+          cp /tmp/utm-extract/Payload/UTM.app/qemu/edk2-aarch64-code.fd dist/Payload/ArchOS.app/edk2/AAVMF_CODE.fd
+          cp /tmp/utm-extract/Payload/UTM.app/qemu/edk2-arm-vars.fd dist/Payload/ArchOS.app/edk2/AAVMF_VARS.fd
+          cp /tmp/utm-extract/Payload/UTM.app/qemu/efi-virtio.rom dist/Payload/ArchOS.app/qemu/efi-virtio.rom
+          rm -rf /tmp/utm-extract /tmp/UTM.ipa
+
       - name: Package Payload/ArchOS.app into ArchOS-iOS.ipa
         run: |
-          mkdir -p dist/Payload
-          cp -R build/DerivedData/Build/Products/Release-iphoneos/ArchOS.app dist/Payload/
           (cd dist && zip -r -9 ArchOS-iOS.ipa Payload)
+          ls -lh dist/ArchOS-iOS.ipa
           (cd dist && shasum -a 256 ArchOS-iOS.ipa > IPA-SHA256.txt)
 
       - uses: actions/upload-artifact@v4

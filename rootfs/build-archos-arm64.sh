@@ -131,7 +131,7 @@ LOADER
 title   ArchOS-iOS (aarch64)
 linux   /Image
 initrd  /initramfs-linux.img
-options root=LABEL=archos rw rootwait zswap.enabled=0 quiet loglevel=3 console=ttyAMA0,115200
+options root=LABEL=archos rw rootwait zswap.enabled=0 earlycon=pl011,0x09000000 console=ttyAMA0,115200
 ENTRY
 
   echo "en_US.UTF-8 UTF-8" > /etc/locale.gen

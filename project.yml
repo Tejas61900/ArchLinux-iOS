@@ -31,6 +31,9 @@ targets:
         INFOPLIST_FILE: Config/Info.plist
         CODE_SIGN_ENTITLEMENTS: Config/ArchOS.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: Sources/JIT/JITBridge.h
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
         OTHER_LDFLAGS:
           - "-ObjC"
           - "-lc++"

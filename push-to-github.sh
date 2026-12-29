@@ -50,7 +50,7 @@ EOF
 chmod 700 "${ASKPASS}"
 trap 'rm -f "${ASKPASS}"' EXIT
 
-GIT_ASKPASS="${ASKPASS}" GIT_TERMINAL_PROMPT=0 git push -u origin main --force
+GIT_ASKPASS="${ASKPASS}" GIT_TERMINAL_PROMPT=0 git push -u origin main
 GIT_ASKPASS="${ASKPASS}" GIT_TERMINAL_PROMPT=0 git push origin "${TAG}" --force
 
 echo "[3/3] Done! Watch your 4-Gate CI build and GitHub Release here:"
