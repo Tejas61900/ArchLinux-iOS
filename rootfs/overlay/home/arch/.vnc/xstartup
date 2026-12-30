@@ -3,6 +3,8 @@ unset SESSION_MANAGER
 unset DBUS_SESSION_BUS_ADDRESS
 export GTK_THEME="catppuccin-mocha-sky-standard+default"
 export XDG_CURRENT_DESKTOP=XFCE
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
+mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
 
 ARCHGLASS_LOG="/tmp/archglass-xstartup.log"
 SERIAL_DEV="/dev/ttyAMA0"
@@ -16,7 +18,14 @@ log_startup() {
 }
 
 xsetroot -solid "#0f111a"
-command -v dbus-launch >/dev/null 2>&1 && eval "$(dbus-launch --sh-syntax --exit-with-session)"
+
+# Start a persistent session D-Bus socket so xfsettingsd/xfce4-session never fail
+DBUS_SOCK="${XDG_RUNTIME_DIR}/archos-dbus.sock"
+rm -f "$DBUS_SOCK"
+if command -v dbus-daemon >/dev/null 2>&1; then
+  dbus-daemon --session --fork --address="unix:path=${DBUS_SOCK}" >> "$ARCHGLASS_LOG" 2>&1 || true
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=${DBUS_SOCK}"
+fi
 
 for bin in xfwm4 polybar plank; do
   if ! command -v "$bin" >/dev/null 2>&1; then
@@ -34,7 +43,22 @@ sleep 0.3
 wireplumber >/dev/null 2>&1 &
 pipewire-pulse >/dev/null 2>&1 &
 
-[ -f /usr/share/backgrounds/archglass.png ] && feh --bg-fill /usr/share/backgrounds/archglass.png &
+# Keep wallpaper scaled to full screen whenever VNC resizes the desktop
+if [ -f /usr/share/backgrounds/archglass.png ]; then
+  feh --bg-fill /usr/share/backgrounds/archglass.png &
+  (
+    LAST_RES=""
+    while true; do
+      CUR_RES=$(xrandr --current 2>/dev/null | awk '/\*/ {print $1; exit}')
+      if [ -n "$CUR_RES" ] && [ "$CUR_RES" != "$LAST_RES" ]; then
+        LAST_RES="$CUR_RES"
+        feh --bg-fill /usr/share/backgrounds/archglass.png >/dev/null 2>&1 || true
+      fi
+      sleep 2
+    done
+  ) &
+fi
+
 xfconf-query -c xfwm4 -p /general/use_compositing -s false 2>/dev/null || true
 picom --backend xrender --no-vsync -b >> "$ARCHGLASS_LOG" 2>&1 || true
 

@@ -4,10 +4,13 @@ import SwiftUI
 struct SessionView: View {
     @ObservedObject var coordinator: AppCoordinator
     @State private var showKeybar = true
+    @State private var showSoftKeyboard = false
     @State private var showHUD = true
     @State private var jitPulse = false
     @State private var zoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
+    @State private var cursorPoint: CGPoint = CGPoint(x: 640, y: 360)
+    @State private var dragLockActive = false
 
     var body: some View {
         ZStack {
@@ -19,13 +22,50 @@ struct SessionView: View {
             .ignoresSafeArea()
 
             if let frame = coordinator.currentFrame {
-                Image(decorative: frame, scale: 1.0)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .scaleEffect(zoomScale)
-                    .offset(panOffset)
-                    .ignoresSafeArea()
+                GeometryReader { geo in
+                    let fbW = max(1, frame.width)
+                    let fbH = max(1, frame.height)
+                    let screenCursor = guestToScreenPoint(
+                        guest: cursorPoint,
+                        container: geo.size,
+                        fbWidth: fbW,
+                        fbHeight: fbH,
+                        zoomScale: zoomScale,
+                        panOffset: panOffset
+                    )
+
+                    ZStack {
+                        Image(decorative: frame, scale: 1.0)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .scaleEffect(zoomScale)
+                            .offset(panOffset)
+
+                        VNCTouchSurface(
+                            inputMode: coordinator.inputMode,
+                            fbWidth: fbW,
+                            fbHeight: fbH,
+                            dragLockActive: dragLockActive,
+                            cursorPoint: $cursorPoint,
+                            zoomScale: $zoomScale,
+                            panOffset: $panOffset
+                        ) { x, y, mask in
+                            Task { try? await coordinator.rfbClient.sendPointer(x: x, y: y, buttonMask: mask) }
+                        }
+                        .frame(width: geo.size.width, height: geo.size.height)
+
+                        // Visible cursor indicator mapped accurately through zoom & pan
+                        Image(systemName: "cursorarrow")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(dragLockActive ? ArchGlassTheme.archCyan : .white)
+                            .shadow(color: .black.opacity(0.85), radius: 2, x: 0, y: 1)
+                            .position(x: screenCursor.x + 5, y: screenCursor.y + 7)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .ignoresSafeArea()
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
@@ -47,10 +87,33 @@ struct SessionView: View {
                 .padding(.horizontal, 16)
             }
 
+            // Hidden native iOS soft-keyboard bridge
+            SoftKeyboardInputView(isActive: $showSoftKeyboard) { sym, down in
+                Task { try? await coordinator.rfbClient.sendKey(keysym: sym, down: down) }
+            }
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+
             VStack(spacing: 8) {
                 if showHUD {
                     topHUDPill
                         .padding(.top, 6)
+                } else {
+                    HStack {
+                        Spacer()
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { showHUD = true }
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(8)
+                                .background(.ultraThinMaterial, in: Circle())
+                                .overlay(Circle().stroke(ArchGlassTheme.borderStroke, lineWidth: 1))
+                        }
+                    }
+                    .padding(.top, 6)
+                    .padding(.trailing, 12)
                 }
                 if let banner = coordinator.telemetry.thermalBanner {
                     Text(banner)
@@ -62,9 +125,24 @@ struct SessionView: View {
                 }
                 Spacer()
                 if showKeybar {
-                    GlassKeybarView { sym, down in
-                        Task { try? await coordinator.rfbClient.sendKey(keysym: sym, down: down) }
-                    }
+                    GlassKeybarView(
+                        onSendKey: { sym, down in
+                            Task { try? await coordinator.rfbClient.sendKey(keysym: sym, down: down) }
+                        },
+                        onRightClick: {
+                            let x = UInt16(max(0, cursorPoint.x))
+                            let y = UInt16(max(0, cursorPoint.y))
+                            Task {
+                                try? await coordinator.rfbClient.sendPointer(x: x, y: y, buttonMask: 0x04)
+                                try? await coordinator.rfbClient.sendPointer(x: x, y: y, buttonMask: 0x00)
+                            }
+                        },
+                        onToggleSoftKeyboard: {
+                            showSoftKeyboard.toggle()
+                        },
+                        isSoftKeyboardOpen: showSoftKeyboard,
+                        dragLockActive: $dragLockActive
+                    )
                     .padding(.bottom, 8)
                 }
             }
@@ -103,6 +181,7 @@ struct SessionView: View {
 
                 Button {
                     coordinator.inputMode = (coordinator.inputMode == .trackpad) ? .directTouch : .trackpad
+                    dragLockActive = false
                 } label: {
                     Label(coordinator.inputMode.rawValue, systemImage: coordinator.inputMode.icon)
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
@@ -112,13 +191,31 @@ struct SessionView: View {
                         .foregroundStyle(.white)
                 }
 
+                if zoomScale > 1.02 {
+                    Button {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            zoomScale = 1.0
+                            panOffset = .zero
+                        }
+                    } label: {
+                        Label(String(format: "%.1f×", zoomScale), systemImage: "arrow.down.right.and.arrow.up.left")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(ArchGlassTheme.electricIndigo.opacity(0.35), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                }
+
                 Button {
                     Task {
-                        try? await coordinator.rfbClient.sendKey(keysym: X11Keysym.superL, down: true)
-                        try? await coordinator.rfbClient.sendKey(keysym: X11Keysym.superL, down: false)
+                        try? await coordinator.rfbClient.sendKey(keysym: X11Keysym.altL, down: true)
+                        try? await coordinator.rfbClient.sendKey(keysym: X11Keysym.f1, down: true)
+                        try? await coordinator.rfbClient.sendKey(keysym: X11Keysym.f1, down: false)
+                        try? await coordinator.rfbClient.sendKey(keysym: X11Keysym.altL, down: false)
                     }
                 } label: {
-                    Label("Rofi", systemImage: "magnifyingglass")
+                    Label("Menu", systemImage: "magnifyingglass")
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -144,8 +241,16 @@ struct SessionView: View {
                         .foregroundStyle(.white)
                 }
 
-                Button { showKeybar.toggle() } label: {
-                    Image(systemName: "keyboard").foregroundStyle(.white)
+                Button { showSoftKeyboard.toggle() } label: {
+                    Image(systemName: showSoftKeyboard ? "keyboard.chevron.compact.down" : "keyboard")
+                        .foregroundStyle(showSoftKeyboard ? ArchGlassTheme.archCyan : .white)
+                }
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { showHUD = false }
+                } label: {
+                    Image(systemName: "chevron.up.circle")
+                        .foregroundStyle(.white.opacity(0.8))
                 }
 
                 Button { Task { await coordinator.shutdownVM() } } label: {
