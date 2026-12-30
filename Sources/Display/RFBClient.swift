@@ -2,7 +2,6 @@
 import Foundation
 import Network
 import UIKit
-import CoreGraphics
 
 actor RFBClient {
     enum Encoding: Int32 {
@@ -13,6 +12,8 @@ actor RFBClient {
         case cursor = -239
         case desktopSize = -223
         case extendedDesktopSize = -308
+        case fence = -312
+        case continuousUpdates = -313
     }
 
     enum RFBError: Error {
@@ -23,17 +24,23 @@ actor RFBClient {
 
     private var connection: NWConnection?
     private var readBuffer = Data()
+    private var readOffset: Int = 0
     private var receiveTask: Task<Void, Never>?
     private var framebuffer = Data()
-    private var frameCallback: (@Sendable (CGImage, Int, Int) -> Void)?
+    private var textureStore: MetalFramebufferStore?
+    private var frameEventCallback: (@Sendable (Int, Int) -> Void)?
 
     private(set) var framebufferWidth: Int = 1280
     private(set) var framebufferHeight: Int = 720
     private(set) var supportsExtendedDesktopSize = true
     private(set) var isConnected = false
+    private var supportsContinuousUpdates = false
+    private var continuousUpdatesActive = false
+    private var supportsFence = false
 
-    func setFrameHandler(_ handler: (@Sendable (CGImage, Int, Int) -> Void)?) {
-        self.frameCallback = handler
+    func attachTextureStore(_ store: MetalFramebufferStore?, onFrameCommitted: (@Sendable (Int, Int) -> Void)?) {
+        self.textureStore = store
+        self.frameEventCallback = onFrameCommitted
     }
 
     func connect(host: String = "127.0.0.1", port: UInt16 = 5900) async throws {
@@ -87,13 +94,17 @@ actor RFBClient {
         }
         resizeFramebuffer(width: max(1, w), height: max(1, h))
 
-        // 5. Pixel format (BGRA8888 LE) + Encodings (Raw + CopyRect + Resize)
+        // 5. Pixel format (BGRA8888 LE) + Encodings (Raw + CopyRect + Resize + ContinuousUpdates + Fence)
         try await sendSetPixelFormatBGRA8()
-        try await sendSetEncodings([.copyRect, .raw, .extendedDesktopSize, .desktopSize])
+        try await sendSetEncodings([
+            .copyRect, .raw,
+            .extendedDesktopSize, .desktopSize,
+            .continuousUpdates, .fence
+        ])
         isConnected = true
         try await requestFramebufferUpdate(incremental: false)
 
-        // 6. Start background frame decoder loop
+        // 6. Start background 60 FPS frame decoder loop
         receiveTask = Task { [weak self] in
             await self?.runReceiveLoop()
         }
@@ -103,7 +114,11 @@ actor RFBClient {
         receiveTask?.cancel()
         receiveTask = nil
         isConnected = false
+        supportsContinuousUpdates = false
+        continuousUpdatesActive = false
+        supportsFence = false
         readBuffer.removeAll(keepingCapacity: false)
+        readOffset = 0
         connection?.cancel()
         connection = nil
     }
@@ -176,6 +191,33 @@ actor RFBClient {
         try await send(pkt)
     }
 
+    private func sendEnableContinuousUpdates(enable: Bool, x: UInt16, y: UInt16, w: UInt16, h: UInt16) async throws {
+        guard isConnected else { return }
+        let pkt: [UInt8] = [
+            150, enable ? 1 : 0,
+            UInt8(x >> 8), UInt8(x & 0xFF),
+            UInt8(y >> 8), UInt8(y & 0xFF),
+            UInt8(w >> 8), UInt8(w & 0xFF),
+            UInt8(h >> 8), UInt8(h & 0xFF)
+        ]
+        try await send(pkt)
+    }
+
+    private func sendFence(flags: UInt32, payload: Data) async throws {
+        guard isConnected else { return }
+        let trimmed = payload.prefix(64)
+        var pkt: [UInt8] = [
+            248, 0, 0, 0,
+            UInt8((flags >> 24) & 0xFF),
+            UInt8((flags >> 16) & 0xFF),
+            UInt8((flags >> 8) & 0xFF),
+            UInt8(flags & 0xFF),
+            UInt8(trimmed.count)
+        ]
+        pkt.append(contentsOf: trimmed)
+        try await send(pkt)
+    }
+
     // MARK: - Receive Loop
 
     private func runReceiveLoop() async {
@@ -187,6 +229,7 @@ actor RFBClient {
                     let hdr = try await readExact(3)
                     let rectCount = Int(readUInt16(hdr, offset: 1))
                     var dirty = false
+                    var resized = false
                     for _ in 0..<rectCount {
                         let rh = try await readExact(12)
                         let rx = Int(readUInt16(rh, offset: 0))
@@ -200,15 +243,28 @@ actor RFBClient {
                             let byteCount = rw * rhgt * 4
                             let pixels = try await readExact(byteCount)
                             blitRaw(pixels: pixels, x: rx, y: ry, w: rw, h: rhgt)
+                            textureStore?.uploadRect(
+                                pixels: pixels,
+                                x: rx, y: ry, w: rw, h: rhgt,
+                                fbWidth: framebufferWidth, fbHeight: framebufferHeight
+                            )
                             dirty = true
                         case Encoding.copyRect.rawValue:
                             let src = try await readExact(4)
                             let sx = Int(readUInt16(src, offset: 0))
                             let sy = Int(readUInt16(src, offset: 2))
-                            copyRect(srcX: sx, srcY: sy, dstX: rx, dstY: ry, w: rw, h: rhgt)
+                            let copied = copyRect(srcX: sx, srcY: sy, dstX: rx, dstY: ry, w: rw, h: rhgt)
+                            if let copied {
+                                textureStore?.uploadRect(
+                                    pixels: copied,
+                                    x: rx, y: ry, w: rw, h: rhgt,
+                                    fbWidth: framebufferWidth, fbHeight: framebufferHeight
+                                )
+                            }
                             dirty = true
                         case Encoding.desktopSize.rawValue:
                             resizeFramebuffer(width: max(1, rw), height: max(1, rhgt))
+                            resized = true
                         case Encoding.extendedDesktopSize.rawValue:
                             let extHdr = try await readExact(4)
                             let numScreens = Int(extHdr[0])
@@ -216,14 +272,30 @@ actor RFBClient {
                                 _ = try await readExact(numScreens * 16)
                             }
                             resizeFramebuffer(width: max(1, rw), height: max(1, rhgt))
+                            resized = true
                         default:
                             throw RFBError.protocolError("Unsupported encoding \(enc)")
                         }
                     }
-                    if dirty, let img = makeCGImage() {
-                        frameCallback?(img, framebufferWidth, framebufferHeight)
+
+                    if resized && supportsContinuousUpdates {
+                        continuousUpdatesActive = true
+                        try await sendEnableContinuousUpdates(
+                            enable: true,
+                            x: 0, y: 0,
+                            w: UInt16(min(65535, framebufferWidth)),
+                            h: UInt16(min(65535, framebufferHeight))
+                        )
                     }
-                    try await requestFramebufferUpdate(incremental: true)
+
+                    if dirty {
+                        textureStore?.requestDraw()
+                        frameEventCallback?(framebufferWidth, framebufferHeight)
+                    }
+
+                    if !continuousUpdatesActive {
+                        try await requestFramebufferUpdate(incremental: true)
+                    }
 
                 case 1: // SetColourMapEntries
                     let hdr = try await readExact(5)
@@ -243,6 +315,28 @@ actor RFBClient {
                         }
                     }
 
+                case 150: // EndOfContinuousUpdates (TigerVNC confirms -313 support)
+                    supportsContinuousUpdates = true
+                    if !continuousUpdatesActive {
+                        continuousUpdatesActive = true
+                        try await sendEnableContinuousUpdates(
+                            enable: true,
+                            x: 0, y: 0,
+                            w: UInt16(min(65535, framebufferWidth)),
+                            h: UInt16(min(65535, framebufferHeight))
+                        )
+                    }
+
+                case 248: // ServerFence
+                    supportsFence = true
+                    let hdr = try await readExact(8)
+                    let flags = readUInt32(hdr, offset: 3)
+                    let len = Int(hdr[7])
+                    let payload = len > 0 ? try await readExact(len) : Data()
+                    if (flags & 0x8000_0000) != 0 {
+                        try await sendFence(flags: flags & 0x7FFF_FFFF, payload: payload)
+                    }
+
                 default:
                     throw RFBError.protocolError("Unknown RFB server message \(msgType)")
                 }
@@ -257,6 +351,7 @@ actor RFBClient {
         framebufferWidth = width
         framebufferHeight = height
         framebuffer = Data(count: width * height * 4)
+        textureStore?.resize(width: width, height: height)
     }
 
     private func blitRaw(pixels: Data, x: Int, y: Int, w: Int, h: Int) {
@@ -276,10 +371,10 @@ actor RFBClient {
         }
     }
 
-    private func copyRect(srcX: Int, srcY: Int, dstX: Int, dstY: Int, w: Int, h: Int) {
+    private func copyRect(srcX: Int, srcY: Int, dstX: Int, dstY: Int, w: Int, h: Int) -> Data? {
         guard w > 0, h > 0,
               srcX >= 0, srcY >= 0, srcX + w <= framebufferWidth, srcY + h <= framebufferHeight,
-              dstX >= 0, dstY >= 0, dstX + w <= framebufferWidth, dstY + h <= framebufferHeight else { return }
+              dstX >= 0, dstY >= 0, dstX + w <= framebufferWidth, dstY + h <= framebufferHeight else { return nil }
         let stride = framebufferWidth * 4
         let rowBytes = w * 4
         var temp = Data(count: rowBytes * h)
@@ -294,27 +389,7 @@ actor RFBClient {
             }
         }
         blitRaw(pixels: temp, x: dstX, y: dstY, w: w, h: h)
-    }
-
-    private func makeCGImage() -> CGImage? {
-        let width = framebufferWidth
-        let height = framebufferHeight
-        guard width > 0, height > 0, framebuffer.count == width * height * 4 else { return nil }
-        guard let provider = CGDataProvider(data: framebuffer as CFData) else { return nil }
-        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
-        return CGImage(
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: bitmapInfo,
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: true,
-            intent: .defaultIntent
-        )
+        return temp
     }
 
     // MARK: - Wire Helpers
@@ -346,10 +421,10 @@ actor RFBClient {
     }
 
     private func readExact(_ count: Int) async throws -> Data {
-        while readBuffer.count < count {
+        while (readBuffer.count - readOffset) < count {
             guard let conn = connection else { throw RFBError.notConnected }
             let chunk: Data = try await withCheckedThrowingContinuation { cont in
-                conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 262144) { data, _, isComplete, err in
                     if let err {
                         cont.resume(throwing: err)
                     } else if let data, !data.isEmpty {
@@ -364,8 +439,14 @@ actor RFBClient {
             if chunk.isEmpty { throw RFBError.connectionClosed }
             readBuffer.append(chunk)
         }
-        let result = Data(readBuffer.prefix(count))
-        readBuffer.removeFirst(count)
+        let start = readBuffer.startIndex + readOffset
+        let end = start + count
+        let result = Data(readBuffer[start..<end])
+        readOffset += count
+        if readOffset >= 65536 || readOffset * 2 >= readBuffer.count {
+            readBuffer.removeFirst(readOffset)
+            readOffset = 0
+        }
         return result
     }
 

@@ -13,7 +13,9 @@ final class AppCoordinator: ObservableObject {
     @Published var inputMode: DesktopInputMode = .trackpad
     @Published var portForwards: [PortForwardRule] = PortForwardRule.defaults
     @Published var releaseSource: ReleaseSourceConfig = ReleaseSourceConfig.defaultFromBundle()
-    @Published var currentFrame: CGImage?
+    @Published var hasFirstFrame: Bool = false
+    @Published var framebufferWidth: Int = 1280
+    @Published var framebufferHeight: Int = 720
     @Published var isRFBConnected: Bool = false
 
     let jitManager = JITManager()
@@ -22,6 +24,7 @@ final class AppCoordinator: ObservableObject {
     let qemuLauncher = QEMULauncher()
     let telemetry = TelemetryMonitor()
     let rfbClient = RFBClient()
+    let framebufferStore = MetalFramebufferStore()
     let audioBridge = AudioBridge()
     let filesBridge = FilesWebDAVBridge()
     private var hardwareInput: HardwareInputBridge?
@@ -84,9 +87,15 @@ final class AppCoordinator: ObservableObject {
         if !jitManager.isDebugged && !allowTCIFallback { return }
         guard await imageManager.verifyImageBeforeBoot() else { return }
 
+        // Lock orientation to landscape immediately on VM launch
+        OrientationLockController.lockToLandscape()
         isBootingSplash = true
+        framebufferStore.reset()
+        hasFirstFrame = false
+
         let tmp = FileManager.default.temporaryDirectory
-        let (w, h) = displayMode.targetSize(for: UIScreen.main.bounds.size, scale: UIScreen.main.scale)
+        let screen = OrientationLockController.activeWindowScene()?.screen ?? UIScreen.main
+        let (w, h) = displayMode.targetSize(for: screen.bounds.size, scale: screen.scale)
         let config = VMConfig(
             guestRAMMB: jetsam.plan.guestRAMMB,
             vcpuCount: min(4, max(2, ProcessInfo.processInfo.activeProcessorCount - 2)),
@@ -112,26 +121,36 @@ final class AppCoordinator: ObservableObject {
         }
 
         try? await qemuLauncher.start(config: config, shareDir: Bundle.main.bundleURL)
-        isBootingSplash = false
         if case .error = qemuLauncher.state {
+            isBootingSplash = false
             return
         }
+        // Set isInSession BEFORE clearing isBootingSplash so landscape lock never drops
         isInSession = true
+        isBootingSplash = false
         startRFBConnectLoop()
     }
 
     private func startRFBConnectLoop() {
         rfbConnectTask?.cancel()
         isRFBConnected = false
-        currentFrame = nil
+        hasFirstFrame = false
 
+        let store = self.framebufferStore
         rfbConnectTask = Task { [weak self] in
             guard let self else { return }
-            await self.rfbClient.setFrameHandler { [weak self] image, width, height in
+            await self.rfbClient.attachTextureStore(store) { [weak self] width, height in
                 Task { @MainActor [weak self] in
-                    self?.currentFrame = image
-                    self?.telemetry.recordFrame(latencyMs: 16)
-                    self?.telemetry.updateResolution(width: width, height: height, scalingMode: self?.displayMode.shortLabel ?? "1080p")
+                    guard let self else { return }
+                    if !self.hasFirstFrame {
+                        self.hasFirstFrame = true
+                    }
+                    if self.framebufferWidth != width || self.framebufferHeight != height {
+                        self.framebufferWidth = width
+                        self.framebufferHeight = height
+                        self.telemetry.updateResolution(width: width, height: height, scalingMode: self.displayMode.shortLabel)
+                    }
+                    self.telemetry.recordFrame(latencyMs: 16)
                 }
             }
 
@@ -139,7 +158,13 @@ final class AppCoordinator: ObservableObject {
                 do {
                     try await self.rfbClient.connect(host: "127.0.0.1", port: 5900)
                     await MainActor.run { self.isRFBConnected = true }
-                    // Stay attached until RFB disconnects
+                    // Send initial landscape desktop size right after connecting
+                    let target = await MainActor.run { () -> (UInt16, UInt16) in
+                        let screen = OrientationLockController.activeWindowScene()?.screen ?? UIScreen.main
+                        return self.displayMode.targetSize(for: screen.bounds.size, scale: screen.scale)
+                    }
+                    try? await self.rfbClient.sendSetDesktopSize(width: target.0, height: target.1)
+
                     while !Task.isCancelled {
                         let connected = await self.rfbClient.isConnected
                         if !connected { break }
@@ -147,7 +172,6 @@ final class AppCoordinator: ObservableObject {
                     }
                     await MainActor.run { self.isRFBConnected = false }
                 } catch {
-                    // TigerVNC still booting inside Arch Linux; retry shortly
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
             }
@@ -178,7 +202,8 @@ final class AppCoordinator: ObservableObject {
         rfbConnectTask?.cancel()
         rfbConnectTask = nil
         isRFBConnected = false
-        currentFrame = nil
+        hasFirstFrame = false
+        framebufferStore.reset()
         audioBridge.stop()
         filesBridge.stop()
         telemetry.stop()

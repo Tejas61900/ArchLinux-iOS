@@ -80,7 +80,7 @@ final class TelemetryMonitor: ObservableObject {
 
     func start(isJITActive: Bool = false, onCriticalThermalPause: @escaping () async -> Void) {
         stop()
-        self.isJITActive = isJITActive
+        self.isJITActive = isActiveOrDefault(isJITActive)
         applyGovernor()
         sampleTimer = Task { [weak self] in
             var criticalSeconds = 0
@@ -107,6 +107,8 @@ final class TelemetryMonitor: ObservableObject {
         }
     }
 
+    private func isActiveOrDefault(_ active: Bool) -> Bool { active }
+
     func stop() {
         sampleTimer?.cancel()
         sampleTimer = nil
@@ -116,20 +118,18 @@ final class TelemetryMonitor: ObservableObject {
 
     private func applyGovernor() {
         switch thermalState {
-        case .nominal:
+        case .nominal, .fair:
+            // Keep full 60 FPS in both nominal and fair thermal states when JIT is active
             targetFPSCap = isJITActive ? (isLowPowerMode ? 30 : 60) : (isLowPowerMode ? 15 : 30)
             thermalBanner = nil
-        case .fair:
-            targetFPSCap = isLowPowerMode ? 20 : 30
-            thermalBanner = nil
         case .serious:
-            targetFPSCap = 15
-            thermalBanner = "Device warm — capped to 15 FPS to save battery"
+            targetFPSCap = isLowPowerMode ? 15 : 20
+            thermalBanner = "Device warm — capped to \(targetFPSCap) FPS to save battery"
         case .critical:
             targetFPSCap = 5
             thermalBanner = "Critical thermal state — VM will auto-pause in 30s"
         @unknown default:
-            targetFPSCap = 30
+            targetFPSCap = 60
         }
     }
 }

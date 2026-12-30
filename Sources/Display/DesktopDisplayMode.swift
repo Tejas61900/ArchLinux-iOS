@@ -25,17 +25,20 @@ enum DesktopDisplayMode: String, CaseIterable, Identifiable {
     }
 
     func targetSize(for screenBounds: CGSize, scale: CGFloat) -> (width: UInt16, height: UInt16) {
-        let isLandscape = screenBounds.width >= screenBounds.height
+        // VM sessions are always landscape-oriented; normalize bounds so a portrait
+        // UIScreen or transient rotation pass can never emit 1080x1920 / 720x1280.
+        let landscapeW = max(screenBounds.width, screenBounds.height)
+        let landscapeH = min(screenBounds.width, screenBounds.height)
         switch self {
         case .nativeRetina:
-            let w = Int((screenBounds.width * scale) / 2) * 2
-            let h = Int((screenBounds.height * scale) / 2) * 2
+            let w = Int((landscapeW * scale) / 2) * 2
+            let h = Int((landscapeH * scale) / 2) * 2
             return (UInt16(clamping: max(640, min(w, 2560))),
                     UInt16(clamping: max(480, min(h, 1600))))
         case .desktop1080p:
-            return isLandscape ? (1920, 1080) : (1080, 1920)
+            return (1920, 1080)
         case .compact720p:
-            return isLandscape ? (1280, 720) : (720, 1280)
+            return (1280, 720)
         }
     }
 }

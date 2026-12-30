@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SessionView: View {
     @ObservedObject var coordinator: AppCoordinator
+    @StateObject private var keyboardObserver = KeyboardViewportObserver()
     @State private var showKeybar = true
     @State private var showSoftKeyboard = false
     @State private var showHUD = true
@@ -11,86 +12,144 @@ struct SessionView: View {
     @State private var panOffset: CGSize = .zero
     @State private var cursorPoint: CGPoint = CGPoint(x: 640, y: 360)
     @State private var dragLockActive = false
+    @State private var isLongPressDragging = false
+    @State private var viewportSize: CGSize = .zero
+    @State private var typingPreview: String = ""
+    @State private var typingClearTask: Task<Void, Never>?
+
+    private var hudTopInset: CGFloat {
+        showHUD ? 44 : 10
+    }
+
+    private var effectiveBottomInset: CGFloat {
+        let keybarH: CGFloat = showKeybar ? 52 : 0
+        return keyboardObserver.keyboardOverlap > 0
+            ? keyboardObserver.keyboardOverlap + keybarH + 12
+            : 0
+    }
 
     var body: some View {
         ZStack {
             ArchGlassTheme.canvasBottom.ignoresSafeArea()
 
-            MetalFramebufferView(zoomScale: zoomScale, panOffset: panOffset) { size in
-                applyDisplayMode(coordinator.displayMode, bounds: size)
-            }
-            .ignoresSafeArea()
+            GeometryReader { geo in
+                let fbW = max(1, coordinator.framebufferWidth)
+                let fbH = max(1, coordinator.framebufferHeight)
+                let screenCursor = guestToScreenPoint(
+                    guest: cursorPoint,
+                    container: geo.size,
+                    fbWidth: fbW,
+                    fbHeight: fbH,
+                    zoomScale: zoomScale,
+                    panOffset: panOffset
+                )
 
-            if let frame = coordinator.currentFrame {
-                GeometryReader { geo in
-                    let fbW = max(1, frame.width)
-                    let fbH = max(1, frame.height)
-                    let screenCursor = guestToScreenPoint(
-                        guest: cursorPoint,
-                        container: geo.size,
-                        fbWidth: fbW,
-                        fbHeight: fbH,
-                        zoomScale: zoomScale,
-                        panOffset: panOffset
-                    )
+                ZStack {
+                    MetalFramebufferView(
+                        store: coordinator.framebufferStore,
+                        targetFPS: coordinator.telemetry.targetFPSCap
+                    ) { size in
+                        applyDisplayMode(coordinator.displayMode, bounds: size)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .scaleEffect(zoomScale)
+                    .offset(panOffset)
 
-                    ZStack {
-                        Image(decorative: frame, scale: 1.0)
-                            .resizable()
-                            .interpolation(.high)
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .scaleEffect(zoomScale)
-                            .offset(panOffset)
-
+                    if coordinator.hasFirstFrame {
                         VNCTouchSurface(
                             inputMode: coordinator.inputMode,
                             fbWidth: fbW,
                             fbHeight: fbH,
                             dragLockActive: dragLockActive,
+                            topInset: hudTopInset,
+                            bottomInset: effectiveBottomInset,
                             cursorPoint: $cursorPoint,
                             zoomScale: $zoomScale,
-                            panOffset: $panOffset
-                        ) { x, y, mask in
-                            Task { try? await coordinator.rfbClient.sendPointer(x: x, y: y, buttonMask: mask) }
-                        }
+                            panOffset: $panOffset,
+                            isLongPressDragging: $isLongPressDragging,
+                            onPointerEvent: { x, y, mask in
+                                Task { try? await coordinator.rfbClient.sendPointer(x: x, y: y, buttonMask: mask) }
+                            },
+                            onThreeFingerSwipeUp: {
+                                showSoftKeyboard = true
+                            },
+                            onThreeFingerSwipeDown: {
+                                if showSoftKeyboard {
+                                    showSoftKeyboard = false
+                                } else {
+                                    withAnimation(.easeInOut(duration: 0.2)) { showHUD.toggle() }
+                                }
+                            }
+                        )
                         .frame(width: geo.size.width, height: geo.size.height)
 
-                        // Visible cursor indicator mapped accurately through zoom & pan
+                        // CRD gray drag ring around cursor during long-press drag or drag-lock
+                        if isLongPressDragging || dragLockActive {
+                            Circle()
+                                .fill(Color.gray.opacity(0.28))
+                                .overlay(
+                                    Circle().stroke(
+                                        dragLockActive ? ArchGlassTheme.archCyan.opacity(0.85) : Color.white.opacity(0.75),
+                                        lineWidth: 2.2
+                                    )
+                                )
+                                .frame(width: 44, height: 44)
+                                .position(x: screenCursor.x, y: screenCursor.y)
+                                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                                .allowsHitTesting(false)
+                        }
+
+                        // Visible mouse cursor mapped accurately through zoom & pan
                         Image(systemName: "cursorarrow")
                             .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(dragLockActive ? ArchGlassTheme.archCyan : .white)
+                            .foregroundStyle((isLongPressDragging || dragLockActive) ? ArchGlassTheme.archCyan : .white)
                             .shadow(color: .black.opacity(0.85), radius: 2, x: 0, y: 1)
                             .position(x: screenCursor.x + 5, y: screenCursor.y + 7)
                             .allowsHitTesting(false)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                ProgressView().tint(ArchGlassTheme.archCyan)
+                                Text(coordinator.isRFBConnected ? "Waiting for ArchGlass first frame..." : "Booting Arch Linux ARM — waiting for TigerVNC (:5900)...")
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white)
+                            }
+                            ForEach(Array(coordinator.qemuLauncher.consoleTail.suffix(12).enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(14)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(ArchGlassTheme.borderStroke, lineWidth: 1))
+                        .padding(.horizontal, 16)
                     }
                 }
-                .ignoresSafeArea()
-            } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        ProgressView().tint(ArchGlassTheme.archCyan)
-                        Text(coordinator.isRFBConnected ? "Waiting for ArchGlass first frame..." : "Booting Arch Linux ARM — waiting for TigerVNC (:5900)...")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.white)
-                    }
-                    ForEach(Array(coordinator.qemuLauncher.consoleTail.suffix(12).enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.75))
-                            .lineLimit(1)
-                    }
+                .onAppear { viewportSize = geo.size }
+                .onChange(of: geo.size) { newSize in
+                    viewportSize = newSize
                 }
-                .padding(14)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(ArchGlassTheme.borderStroke, lineWidth: 1))
-                .padding(.horizontal, 16)
             }
+            .ignoresSafeArea()
 
-            // Hidden native iOS soft-keyboard bridge
-            SoftKeyboardInputView(isActive: $showSoftKeyboard) { sym, down in
-                Task { try? await coordinator.rfbClient.sendKey(keysym: sym, down: down) }
-            }
+            // Hidden native iOS soft-keyboard bridge with live typing echo & dynamic cursor tracking
+            SoftKeyboardInputView(
+                isActive: $showSoftKeyboard,
+                onSendKey: { sym, down in
+                    Task { try? await coordinator.rfbClient.sendKey(keysym: sym, down: down) }
+                },
+                onTypedText: { text in
+                    handleLiveTypedText(text)
+                    ensureCursorVisibleAboveKeyboard(animated: true)
+                },
+                onBackspace: {
+                    if !typingPreview.isEmpty { typingPreview.removeLast() }
+                    scheduleTypingPreviewClear()
+                    ensureCursorVisibleAboveKeyboard(animated: true)
+                }
+            )
             .frame(width: 1, height: 1)
             .allowsHitTesting(false)
 
@@ -115,6 +174,7 @@ struct SessionView: View {
                     .padding(.top, 6)
                     .padding(.trailing, 12)
                 }
+
                 if let banner = coordinator.telemetry.thermalBanner {
                     Text(banner)
                         .font(.caption2.bold())
@@ -123,7 +183,31 @@ struct SessionView: View {
                         .background(ArchGlassTheme.warnAmber.opacity(0.92), in: Capsule())
                         .foregroundStyle(.black)
                 }
+
                 Spacer()
+
+                // Dynamic live typing preview capsule pinned above the keybar while typing
+                if showSoftKeyboard && !typingPreview.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "keyboard")
+                            .font(.caption2)
+                            .foregroundStyle(ArchGlassTheme.archCyan)
+                        Text(typingPreview)
+                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                        Rectangle()
+                            .fill(ArchGlassTheme.archCyan)
+                            .frame(width: 2, height: 14)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(ArchGlassTheme.archCyan.opacity(0.5), lineWidth: 1))
+                    .transition(.opacity)
+                }
+
                 if showKeybar {
                     GlassKeybarView(
                         onSendKey: { sym, down in
@@ -146,6 +230,72 @@ struct SessionView: View {
                     .padding(.bottom, 8)
                 }
             }
+        }
+        .onChange(of: keyboardObserver.keyboardOverlap) { _ in
+            ensureCursorVisibleAboveKeyboard(animated: true)
+        }
+        .onChange(of: showSoftKeyboard) { open in
+            if !open {
+                typingPreview = ""
+                typingClearTask?.cancel()
+            }
+        }
+    }
+
+    private func handleLiveTypedText(_ text: String) {
+        if text == "\n" || text == "\r" || text == "\t" {
+            typingPreview = ""
+            typingClearTask?.cancel()
+            return
+        }
+        typingPreview.append(text)
+        if typingPreview.count > 36 {
+            typingPreview = String(typingPreview.suffix(36))
+        }
+        scheduleTypingPreviewClear()
+    }
+
+    private func scheduleTypingPreviewClear() {
+        typingClearTask?.cancel()
+        typingClearTask = Task {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if !Task.isCancelled {
+                await MainActor.run { typingPreview = "" }
+            }
+        }
+    }
+
+    private func ensureCursorVisibleAboveKeyboard(animated: Bool) {
+        guard viewportSize.width > 0, viewportSize.height > 0 else { return }
+        let targetPan: CGSize
+        if effectiveBottomInset > 0 {
+            targetPan = autoPanOffsetForCursor(
+                cursorGuest: cursorPoint,
+                currentPan: panOffset,
+                container: viewportSize,
+                fbWidth: max(1, coordinator.framebufferWidth),
+                fbHeight: max(1, coordinator.framebufferHeight),
+                zoomScale: zoomScale,
+                topInset: hudTopInset,
+                bottomInset: effectiveBottomInset
+            )
+        } else {
+            targetPan = clampedPanOffset(
+                panOffset,
+                container: viewportSize,
+                fbWidth: max(1, coordinator.framebufferWidth),
+                fbHeight: max(1, coordinator.framebufferHeight),
+                zoomScale: zoomScale,
+                topInset: hudTopInset,
+                bottomInset: 0
+            )
+        }
+        if animated {
+            withAnimation(.easeOut(duration: max(0.16, keyboardObserver.animationDuration))) {
+                panOffset = targetPan
+            }
+        } else {
+            panOffset = targetPan
         }
     }
 
@@ -227,7 +377,8 @@ struct SessionView: View {
                     ForEach(DesktopDisplayMode.allCases) { mode in
                         Button {
                             coordinator.displayMode = mode
-                            applyDisplayMode(mode, bounds: UIScreen.main.bounds.size)
+                            let bounds = viewportSize.width > 0 ? viewportSize : (OrientationLockController.activeWindowScene()?.screen.bounds.size ?? UIScreen.main.bounds.size)
+                            applyDisplayMode(mode, bounds: bounds)
                         } label: {
                             Label(mode.rawValue, systemImage: mode == coordinator.displayMode ? "checkmark" : mode.icon)
                         }
@@ -266,7 +417,9 @@ struct SessionView: View {
     }
 
     private func applyDisplayMode(_ mode: DesktopDisplayMode, bounds: CGSize) {
-        let (w, h) = mode.targetSize(for: bounds, scale: UIScreen.main.scale)
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let scale = OrientationLockController.activeWindowScene()?.screen.scale ?? UIScreen.main.scale
+        let (w, h) = mode.targetSize(for: bounds, scale: scale)
         coordinator.telemetry.updateResolution(width: Int(w), height: Int(h), scalingMode: mode.shortLabel)
         Task { try? await coordinator.rfbClient.sendSetDesktopSize(width: w, height: h) }
     }

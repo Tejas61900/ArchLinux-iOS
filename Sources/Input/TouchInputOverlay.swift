@@ -2,6 +2,59 @@
 import SwiftUI
 import UIKit
 
+/// Observes live iOS keyboard frame overlap in window coordinates (handles landscape, QuickType, hardware keyboards).
+@MainActor
+final class KeyboardViewportObserver: ObservableObject {
+    @Published var keyboardOverlap: CGFloat = 0
+    @Published var animationDuration: Double = 0.25
+
+    private var tokens: [NSObjectProtocol] = []
+
+    init() {
+        let nc = NotificationCenter.default
+        tokens.append(nc.addObserver(
+            forName: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            Task { @MainActor [weak self] in
+                self?.handle(note, isHiding: false)
+            }
+        })
+        tokens.append(nc.addObserver(
+            forName: UIResponder.keyboardWillHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            Task { @MainActor [weak self] in
+                self?.handle(note, isHiding: true)
+            }
+        })
+    }
+
+    private func handle(_ note: Notification, isHiding: Bool) {
+        guard let info = note.userInfo else { return }
+        animationDuration = (info[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+        guard !isHiding,
+              let endFrameScreen = (info[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue,
+              let window = UIApplication.shared.connectedScenes
+                  .compactMap({ $0 as? UIWindowScene })
+                  .flatMap({ $0.windows })
+                  .first(where: { $0.isKeyWindow })
+        else {
+            keyboardOverlap = 0
+            return
+        }
+        let endInWindow = window.convert(endFrameScreen, from: window.screen.coordinateSpace)
+        let intersection = window.bounds.intersection(endInWindow)
+        keyboardOverlap = intersection.isNull ? 0 : max(0, window.bounds.maxY - intersection.minY)
+    }
+
+    deinit {
+        tokens.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+}
+
 /// Computes the aspect-fit rectangle of a guest framebuffer inside a container size.
 func fittedFramebufferRect(container: CGSize, fbWidth: Int, fbHeight: Int) -> CGRect {
     guard container.width > 0, container.height > 0, fbWidth > 0, fbHeight > 0 else {
@@ -40,34 +93,112 @@ func guestToScreenPoint(
     )
 }
 
-/// Clamps panOffset so the zoomed desktop never drifts off-screen.
+/// Inset-aware pan clamping (allows shifting the desktop upward above the iOS keyboard even at 1.0x zoom).
 func clampedPanOffset(
     _ proposed: CGSize,
     container: CGSize,
     fbWidth: Int,
     fbHeight: Int,
-    zoomScale: CGFloat
+    zoomScale: CGFloat,
+    topInset: CGFloat = 0,
+    bottomInset: CGFloat = 0,
+    overscrollMargin: CGFloat = 40
 ) -> CGSize {
-    guard zoomScale > 1.01 else { return .zero }
     let fit = fittedFramebufferRect(container: container, fbWidth: fbWidth, fbHeight: fbHeight)
-    let maxPanX = max(0, (fit.width * zoomScale - container.width) * 0.5 + 40)
-    let maxPanY = max(0, (fit.height * zoomScale - container.height) * 0.5 + 40)
-    return CGSize(
-        width: min(max(proposed.width, -maxPanX), maxPanX),
-        height: min(max(proposed.height, -maxPanY), maxPanY)
+    let scaledW = fit.width * zoomScale
+    let scaledH = fit.height * zoomScale
+    let cy = container.height * 0.5
+
+    let maxPanX: CGFloat = (zoomScale <= 1.01 && bottomInset <= 0)
+        ? 0
+        : max(0, (scaledW - container.width) * 0.5 + (zoomScale > 1.01 ? overscrollMargin : 0))
+    let clampedX = min(max(proposed.width, -maxPanX), maxPanX)
+
+    let contentTopAtZero = cy - scaledH * 0.5
+    let contentBottomAtZero = cy + scaledH * 0.5
+    let visibleTop = topInset
+    let visibleBottom = max(visibleTop + 48, container.height - bottomInset)
+
+    let maxPanY = max(0, visibleTop - contentTopAtZero + (zoomScale > 1.01 ? overscrollMargin : 0))
+    let minPanY = min(0, visibleBottom - contentBottomAtZero - (zoomScale > 1.01 ? overscrollMargin : 0))
+
+    let clampedY: CGFloat
+    if zoomScale <= 1.01 && bottomInset <= 0 {
+        clampedY = 0
+    } else if minPanY <= maxPanY {
+        clampedY = min(max(proposed.height, minPanY), maxPanY)
+    } else {
+        let visibleCenterY = (visibleTop + visibleBottom) * 0.5
+        clampedY = visibleCenterY - cy
+    }
+
+    return CGSize(width: clampedX, height: clampedY)
+}
+
+/// Computes a pan offset that keeps `cursorGuest` inside the unobstructed visible rect above the keyboard.
+func autoPanOffsetForCursor(
+    cursorGuest: CGPoint,
+    currentPan: CGSize,
+    container: CGSize,
+    fbWidth: Int,
+    fbHeight: Int,
+    zoomScale: CGFloat,
+    topInset: CGFloat,
+    bottomInset: CGFloat,
+    edgeMarginX: CGFloat = 36,
+    edgeMarginY: CGFloat = 28
+) -> CGSize {
+    guard container.width > 0, container.height > 0 else { return currentPan }
+    let screen = guestToScreenPoint(
+        guest: cursorGuest,
+        container: container,
+        fbWidth: fbWidth,
+        fbHeight: fbHeight,
+        zoomScale: zoomScale,
+        panOffset: currentPan
+    )
+
+    let minX = edgeMarginX
+    let maxX = max(minX, container.width - edgeMarginX)
+    let minY = topInset + edgeMarginY
+    let maxY = max(minY, container.height - bottomInset - edgeMarginY)
+
+    var dx: CGFloat = 0
+    var dy: CGFloat = 0
+
+    if screen.x < minX { dx = minX - screen.x }
+    else if screen.x > maxX { dx = maxX - screen.x }
+
+    if screen.y < minY { dy = minY - screen.y }
+    else if screen.y > maxY { dy = maxY - screen.y }
+
+    let proposed = CGSize(width: currentPan.width + dx, height: currentPan.height + dy)
+    return clampedPanOffset(
+        proposed,
+        container: container,
+        fbWidth: fbWidth,
+        fbHeight: fbHeight,
+        zoomScale: zoomScale,
+        topInset: topInset,
+        bottomInset: bottomInset
     )
 }
 
-/// Chrome Remote Desktop-style touch, trackpad, pinch-to-zoom, pan, drag, right/middle-click, and scroll surface.
+/// Chrome Remote Desktop-style touch, trackpad, pinch-to-zoom, pan, long-press drag, 3-finger keyboard/HUD swipes, and edge auto-pan.
 struct VNCTouchSurface: UIViewRepresentable {
     let inputMode: DesktopInputMode
     let fbWidth: Int
     let fbHeight: Int
     let dragLockActive: Bool
+    let topInset: CGFloat
+    let bottomInset: CGFloat
     @Binding var cursorPoint: CGPoint
     @Binding var zoomScale: CGFloat
     @Binding var panOffset: CGSize
+    @Binding var isLongPressDragging: Bool
     let onPointerEvent: (UInt16, UInt16, UInt8) -> Void
+    let onThreeFingerSwipeUp: () -> Void
+    let onThreeFingerSwipeDown: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -77,52 +208,7 @@ struct VNCTouchSurface: UIViewRepresentable {
         let view = UIView()
         view.backgroundColor = .clear
         view.isMultipleTouchEnabled = true
-
-        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
-        singleTap.numberOfTapsRequired = 1
-        singleTap.numberOfTouchesRequired = 1
-
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-        doubleTap.numberOfTouchesRequired = 1
-        singleTap.require(toFail: doubleTap)
-
-        let twoFingerTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTwoFingerTap(_:)))
-        twoFingerTap.numberOfTapsRequired = 1
-        twoFingerTap.numberOfTouchesRequired = 2
-
-        let threeFingerTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleThreeFingerTap(_:)))
-        threeFingerTap.numberOfTapsRequired = 1
-        threeFingerTap.numberOfTouchesRequired = 3
-
-        let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
-        longPress.minimumPressDuration = 0.45
-
-        let oneFingerPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleOneFingerPan(_:)))
-        oneFingerPan.minimumNumberOfTouches = 1
-        oneFingerPan.maximumNumberOfTouches = 1
-
-        let twoFingerPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTwoFingerPan(_:)))
-        twoFingerPan.minimumNumberOfTouches = 2
-        twoFingerPan.maximumNumberOfTouches = 2
-        twoFingerPan.delegate = context.coordinator
-
-        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
-        pinch.delegate = context.coordinator
-
-        let threeFingerPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleThreeFingerPan(_:)))
-        threeFingerPan.minimumNumberOfTouches = 3
-        threeFingerPan.maximumNumberOfTouches = 3
-
-        view.addGestureRecognizer(doubleTap)
-        view.addGestureRecognizer(singleTap)
-        view.addGestureRecognizer(twoFingerTap)
-        view.addGestureRecognizer(threeFingerTap)
-        view.addGestureRecognizer(longPress)
-        view.addGestureRecognizer(oneFingerPan)
-        view.addGestureRecognizer(twoFingerPan)
-        view.addGestureRecognizer(pinch)
-        view.addGestureRecognizer(threeFingerPan)
+        context.coordinator.installGestures(on: view)
         return view
     }
 
@@ -137,21 +223,96 @@ struct VNCTouchSurface: UIViewRepresentable {
         private var lastTwoFingerPoint: CGPoint = .zero
         private var pinchStartScale: CGFloat = 1.0
         private var scrollAccumY: CGFloat = 0
-        private var isLongPressDragging: Bool = false
+
+        private var singleTap: UITapGestureRecognizer!
+        private var doubleTap: UITapGestureRecognizer!
+        private var twoFingerTap: UITapGestureRecognizer!
+        private var threeFingerTap: UITapGestureRecognizer!
+        private var longPress: UILongPressGestureRecognizer!
+        private var oneFingerPan: UIPanGestureRecognizer!
+        private var twoFingerPan: UIPanGestureRecognizer!
+        private var pinch: UIPinchGestureRecognizer!
+        private var threeFingerSwipeUp: UISwipeGestureRecognizer!
+        private var threeFingerSwipeDown: UISwipeGestureRecognizer!
 
         init(parent: VNCTouchSurface) {
             self.parent = parent
         }
 
-        // Allow pinch-to-zoom and 2-finger viewport pan simultaneously (like Chrome Remote Desktop / Photos)
+        func installGestures(on view: UIView) {
+            doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+            doubleTap.numberOfTapsRequired = 2
+            doubleTap.numberOfTouchesRequired = 1
+            doubleTap.cancelsTouchesInView = false
+
+            singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
+            singleTap.numberOfTapsRequired = 1
+            singleTap.numberOfTouchesRequired = 1
+
+            twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap(_:)))
+            twoFingerTap.numberOfTapsRequired = 1
+            twoFingerTap.numberOfTouchesRequired = 2
+
+            threeFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleThreeFingerTap(_:)))
+            threeFingerTap.numberOfTapsRequired = 1
+            threeFingerTap.numberOfTouchesRequired = 3
+
+            longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+            longPress.minimumPressDuration = 0.45
+            longPress.allowableMovement = 12
+
+            oneFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleOneFingerPan(_:)))
+            oneFingerPan.minimumNumberOfTouches = 1
+            oneFingerPan.maximumNumberOfTouches = 1
+            oneFingerPan.delegate = self
+
+            twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
+            twoFingerPan.minimumNumberOfTouches = 2
+            twoFingerPan.maximumNumberOfTouches = 2
+            twoFingerPan.delegate = self
+
+            pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+            pinch.delegate = self
+
+            threeFingerSwipeUp = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerSwipeUp(_:)))
+            threeFingerSwipeUp.numberOfTouchesRequired = 3
+            threeFingerSwipeUp.direction = .up
+
+            threeFingerSwipeDown = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerSwipeDown(_:)))
+            threeFingerSwipeDown.numberOfTouchesRequired = 3
+            threeFingerSwipeDown.direction = .down
+
+            singleTap.require(toFail: doubleTap)
+            singleTap.require(toFail: oneFingerPan)
+            singleTap.require(toFail: longPress)
+            twoFingerTap.require(toFail: twoFingerPan)
+            twoFingerTap.require(toFail: pinch)
+            threeFingerTap.require(toFail: threeFingerSwipeUp)
+            threeFingerTap.require(toFail: threeFingerSwipeDown)
+
+            [doubleTap, singleTap, twoFingerTap, threeFingerTap,
+             longPress, oneFingerPan, twoFingerPan, pinch,
+             threeFingerSwipeUp, threeFingerSwipeDown].forEach { view.addGestureRecognizer($0) }
+        }
+
+        // Allow pinch-to-zoom and 2-finger viewport pan simultaneously (exact identity match only)
         nonisolated func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            let isPinchAndTwoPan =
-                (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer is UIPanGestureRecognizer) ||
-                (gestureRecognizer is UIPanGestureRecognizer && otherGestureRecognizer is UIPinchGestureRecognizer)
-            return isPinchAndTwoPan
+            MainActor.assumeIsolated {
+                (gestureRecognizer === pinch && otherGestureRecognizer === twoFingerPan) ||
+                (gestureRecognizer === twoFingerPan && otherGestureRecognizer === pinch)
+            }
+        }
+
+        nonisolated func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            MainActor.assumeIsolated {
+                if gestureRecognizer === oneFingerPan {
+                    return longPress.state != .began && longPress.state != .changed
+                }
+                return true
+            }
         }
 
         private func clampCursor(_ pt: CGPoint) -> CGPoint {
@@ -233,33 +394,44 @@ struct VNCTouchSurface: UIViewRepresentable {
             } else {
                 target = clampCursor(parent.cursorPoint)
             }
-            // Middle click (X11 button 2 = bit 0x02)
             sendClick(at: target, buttonMask: 0x02)
+        }
+
+        @objc func handleThreeFingerSwipeUp(_ gr: UISwipeGestureRecognizer) {
+            guard gr.state == .ended else { return }
+            parent.onThreeFingerSwipeUp()
+        }
+
+        @objc func handleThreeFingerSwipeDown(_ gr: UISwipeGestureRecognizer) {
+            guard gr.state == .ended else { return }
+            parent.onThreeFingerSwipeDown()
         }
 
         @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
             guard let view = gr.view else { return }
             if parent.inputMode == .directTouch {
                 if gr.state == .began {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     let target = mapScreenPointToGuest(gr.location(in: view), in: view)
                     parent.cursorPoint = target
                     sendClick(at: target, buttonMask: 0x04)
                 }
             } else {
-                // Chrome Remote Desktop Trackpad mode: long-press + drag = left-button drag-and-drop
+                // Chrome Remote Desktop Trackpad mode: long-press + drag with gray ring feedback
                 let loc = gr.location(in: view)
                 switch gr.state {
                 case .began:
-                    isLongPressDragging = true
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    parent.isLongPressDragging = true
                     lastOneFingerPoint = loc
                     let pt = clampCursor(parent.cursorPoint)
                     parent.onPointerEvent(UInt16(pt.x), UInt16(pt.y), 0x01)
                 case .changed:
-                    guard isLongPressDragging else { return }
+                    guard parent.isLongPressDragging else { return }
                     moveTrackpadCursor(to: loc, in: view, buttonMask: 0x01)
                 case .ended, .cancelled, .failed:
-                    if isLongPressDragging {
-                        isLongPressDragging = false
+                    if parent.isLongPressDragging {
+                        parent.isLongPressDragging = false
                         let pt = clampCursor(parent.cursorPoint)
                         parent.onPointerEvent(UInt16(pt.x), UInt16(pt.y), 0x00)
                     }
@@ -283,6 +455,20 @@ struct VNCTouchSurface: UIViewRepresentable {
             ))
             parent.cursorPoint = next
             parent.onPointerEvent(UInt16(next.x), UInt16(next.y), buttonMask)
+
+            // Smoothly auto-pan viewport when zoomed in or keyboard is open so cursor never leaves visible area
+            if parent.zoomScale > 1.02 || parent.bottomInset > 0 {
+                parent.panOffset = autoPanOffsetForCursor(
+                    cursorGuest: next,
+                    currentPan: parent.panOffset,
+                    container: view.bounds.size,
+                    fbWidth: parent.fbWidth,
+                    fbHeight: parent.fbHeight,
+                    zoomScale: parent.zoomScale,
+                    topInset: parent.topInset,
+                    bottomInset: parent.bottomInset
+                )
+            }
         }
 
         @objc func handleOneFingerPan(_ gr: UIPanGestureRecognizer) {
@@ -305,7 +491,6 @@ struct VNCTouchSurface: UIViewRepresentable {
                     break
                 }
             } else {
-                // Direct touch drag = left mouse button drag
                 let pt = mapScreenPointToGuest(loc, in: view)
                 parent.cursorPoint = pt
                 switch gr.state {
@@ -332,12 +517,22 @@ struct VNCTouchSurface: UIViewRepresentable {
                     container: view.bounds.size,
                     fbWidth: parent.fbWidth,
                     fbHeight: parent.fbHeight,
-                    zoomScale: newScale
+                    zoomScale: newScale,
+                    topInset: parent.topInset,
+                    bottomInset: parent.bottomInset
                 )
             case .ended, .cancelled:
                 if parent.zoomScale < 1.05 {
                     parent.zoomScale = 1.0
-                    parent.panOffset = .zero
+                    parent.panOffset = clampedPanOffset(
+                        parent.panOffset,
+                        container: view.bounds.size,
+                        fbWidth: parent.fbWidth,
+                        fbHeight: parent.fbHeight,
+                        zoomScale: 1.0,
+                        topInset: parent.topInset,
+                        bottomInset: parent.bottomInset
+                    )
                 }
             default:
                 break
@@ -346,8 +541,12 @@ struct VNCTouchSurface: UIViewRepresentable {
 
         @objc func handleTwoFingerPan(_ gr: UIPanGestureRecognizer) {
             guard let view = gr.view else { return }
-            if parent.zoomScale > 1.05 {
-                // Zoomed in: 2-finger drag pans the zoomed viewport smoothly (Chrome Remote Desktop behavior)
+            if parent.zoomScale > 1.05 || parent.bottomInset > 0 {
+                // Guard 2 touches to eliminate centroid jump when lifting 1 finger
+                guard gr.numberOfTouches == 2 else {
+                    lastTwoFingerPoint = gr.location(in: view)
+                    return
+                }
                 let loc = gr.location(in: view)
                 switch gr.state {
                 case .began:
@@ -365,20 +564,16 @@ struct VNCTouchSurface: UIViewRepresentable {
                         container: view.bounds.size,
                         fbWidth: parent.fbWidth,
                         fbHeight: parent.fbHeight,
-                        zoomScale: parent.zoomScale
+                        zoomScale: parent.zoomScale,
+                        topInset: parent.topInset,
+                        bottomInset: parent.bottomInset
                     )
                 default:
                     break
                 }
             } else {
-                // At 1.0x zoom: 2-finger vertical drag sends mouse scroll wheel
                 sendScrollFromPan(gr)
             }
-        }
-
-        @objc func handleThreeFingerPan(_ gr: UIPanGestureRecognizer) {
-            // 3-finger vertical drag scrolls at any zoom level (including when zoomed in)
-            sendScrollFromPan(gr)
         }
 
         private func sendScrollFromPan(_ gr: UIPanGestureRecognizer) {
@@ -408,10 +603,14 @@ struct VNCTouchSurface: UIViewRepresentable {
 struct SoftKeyboardInputView: UIViewRepresentable {
     @Binding var isActive: Bool
     let onSendKey: (UInt32, Bool) -> Void
+    let onTypedText: (String) -> Void
+    let onBackspace: () -> Void
 
     func makeUIView(context: Context) -> KeyInputResponderView {
         let view = KeyInputResponderView()
         view.onSendKey = onSendKey
+        view.onTypedText = onTypedText
+        view.onBackspace = onBackspace
         view.onResign = {
             Task { @MainActor in
                 if isActive { isActive = false }
@@ -422,6 +621,8 @@ struct SoftKeyboardInputView: UIViewRepresentable {
 
     func updateUIView(_ uiView: KeyInputResponderView, context: Context) {
         uiView.onSendKey = onSendKey
+        uiView.onTypedText = onTypedText
+        uiView.onBackspace = onBackspace
         if isActive && !uiView.isFirstResponder {
             uiView.becomeFirstResponder()
         } else if !isActive && uiView.isFirstResponder {
@@ -432,6 +633,8 @@ struct SoftKeyboardInputView: UIViewRepresentable {
 
 final class KeyInputResponderView: UIView, UIKeyInput {
     var onSendKey: ((UInt32, Bool) -> Void)?
+    var onTypedText: ((String) -> Void)?
+    var onBackspace: (() -> Void)?
     var onResign: (() -> Void)?
 
     var autocorrectionType: UITextAutocorrectionType = .no
@@ -453,6 +656,7 @@ final class KeyInputResponderView: UIView, UIKeyInput {
     var hasText: Bool { true }
 
     func insertText(_ text: String) {
+        onTypedText?(text)
         for scalar in text.unicodeScalars {
             let sym: UInt32
             switch scalar.value {
@@ -471,6 +675,7 @@ final class KeyInputResponderView: UIView, UIKeyInput {
     }
 
     func deleteBackward() {
+        onBackspace?()
         onSendKey?(X11Keysym.backspace, true)
         onSendKey?(X11Keysym.backspace, false)
     }

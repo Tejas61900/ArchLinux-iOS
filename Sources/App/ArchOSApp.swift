@@ -3,8 +3,13 @@ import SwiftUI
 
 @main
 struct ArchOSApp: App {
+    @UIApplicationDelegateAdaptor(ArchOSAppDelegate.self) private var appDelegate
     @StateObject private var coordinator = AppCoordinator()
     @Environment(\.scenePhase) private var scenePhase
+
+    private var shouldLockLandscape: Bool {
+        coordinator.isBootingSplash || coordinator.isInSession
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -21,6 +26,13 @@ struct ArchOSApp: App {
                 }
             }
             .preferredColorScheme(.dark)
+            .onChange(of: shouldLockLandscape) { lockLandscape in
+                if lockLandscape {
+                    OrientationLockController.lockToLandscape()
+                } else {
+                    OrientationLockController.restoreDefault()
+                }
+            }
             .onOpenURL { url in
                 coordinator.handleIncomingURL(url)
             }
@@ -29,6 +41,9 @@ struct ArchOSApp: App {
             }
             .onChange(of: scenePhase) { newPhase in
                 coordinator.handleScenePhaseChange(newPhase)
+                if newPhase == .active && shouldLockLandscape {
+                    OrientationLockController.lockToLandscape()
+                }
             }
         }
     }
