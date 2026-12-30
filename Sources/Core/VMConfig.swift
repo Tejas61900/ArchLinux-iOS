@@ -46,12 +46,13 @@ struct VMConfig: Equatable {
     var portForwards: [PortForwardRule]
 
     func buildQEMUArguments(shareDir: URL) -> [String] {
+        let safeTB = min(tbCacheMB, 256)
         let accelArg: String
         switch jitMode {
         case .jitTCG:
-            accelArg = "tcg,tb-size=\(tbCacheMB),thread=multi,split-wx=on"
+            accelArg = "tcg,tb-size=\(safeTB),thread=multi,split-wx=on"
         case .tciFallback:
-            accelArg = "tcg,tb-size=\(min(tbCacheMB, 256)),thread=single"
+            accelArg = "tcg,tb-size=\(min(safeTB, 128)),thread=single"
         }
 
         let activeForwards = portForwards
@@ -67,21 +68,17 @@ struct VMConfig: Equatable {
             "qemu-system-aarch64",
             "-L", shareDir.appendingPathComponent("qemu").path,
             "-machine", "virt,highmem=on",
-            "-cpu", "max,pauth-impdef=on",
+            "-cpu", "cortex-a72",
             "-smp", "\(vcpuCount)",
             "-m", "\(guestRAMMB)",
             "-accel", accelArg,
-            "-drive", "if=pflash,format=raw,unit=0,readonly=on,file=\(efiCodeURL.path)",
-            "-drive", "if=pflash,format=raw,unit=1,file=\(efiVarsURL.path)",
-            "-drive", "if=none,id=hd0,file=\(diskImageURL.path),format=qcow2,cache=writeback,discard=unmap",
+            "-drive", "if=pflash,format=raw,unit=0,readonly=on,file.locking=off,file=\(efiCodeURL.path)",
+            "-drive", "if=pflash,format=raw,unit=1,file.locking=off,file=\(efiVarsURL.path)",
+            "-drive", "if=none,id=hd0,file=\(diskImageURL.path),format=qcow2,cache=writeback,discard=unmap,file.locking=off",
             "-device", "virtio-blk-pci,drive=hd0,bootindex=1",
-            "-device", "ramfb",
-            "-device", "virtio-gpu-pci,xres=\(displayWidth),yres=\(displayHeight)",
             "-display", "none",
             "-netdev", netdev,
-            "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,romfile=\"\"",
-            "-device", "virtio-keyboard-pci",
-            "-device", "virtio-tablet-pci",
+            "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,romfile=",
             "-device", "virtio-rng-pci",
             "-serial", "file:\(serialLogURL.path)",
             "-qmp", "unix:\(qmpSocketURL.path),server=on,wait=off",

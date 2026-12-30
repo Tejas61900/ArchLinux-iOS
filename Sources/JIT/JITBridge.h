@@ -14,6 +14,7 @@ void archos_txm_detach(void);
 
 // Dynamic QEMU runtime launcher (dlopen + dlsym on UTM's qemu-aarch64-softmmu.framework)
 bool archos_qemu_start(const char *framework_path,
+                       const char *stderr_log_path,
                        int argc,
                        const char *const *argv,
                        char *err_buf,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "JITBridge.h"
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -95,7 +96,11 @@ static void archos_free_ctx(archos_qemu_ctx_t *ctx) {
 static void *archos_qemu_thread_main(void *opaque) {
     archos_qemu_ctx_t *ctx = (archos_qemu_ctx_t *)opaque;
     if (ctx && ctx->qemu_init && ctx->qemu_main_loop && ctx->qemu_cleanup) {
+        fprintf(stderr, "[ArchOS] Invoking qemu_init(argc=%d)...\n", ctx->argc);
+        fflush(stderr);
         int rc = ctx->qemu_init(ctx->argc, (const char **)ctx->argv, (const char **)environ);
+        fprintf(stderr, "[ArchOS] qemu_init returned %d\n", rc);
+        fflush(stderr);
         if (rc == 0) {
             ctx->qemu_main_loop();
             ctx->qemu_cleanup();
@@ -111,6 +116,7 @@ bool archos_qemu_is_running(void) {
 }
 
 bool archos_qemu_start(const char *framework_path,
+                       const char *stderr_log_path,
                        int argc,
                        const char *const *argv,
                        char *err_buf,
@@ -133,9 +139,24 @@ bool archos_qemu_start(const char *framework_path,
         return false;
     }
 
+    if (stderr_log_path && stderr_log_path[0] != '\0') {
+        int fd = open(stderr_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            dup2(fd, STDERR_FILENO);
+            close(fd);
+            fprintf(stderr, "[ArchOS] Starting QEMU runtime: %s\n", framework_path);
+            for (int i = 0; i < argc; i++) {
+                fprintf(stderr, "  argv[%d] = %s\n", i, argv[i] ? argv[i] : "(null)");
+            }
+            fflush(stderr);
+        }
+    }
+
     void *handle = dlopen(framework_path, RTLD_LOCAL);
     if (!handle) {
         const char *dle = dlerror();
+        fprintf(stderr, "[ArchOS] dlopen failed: %s\n", dle ? dle : "unknown error");
+        fflush(stderr);
         if (err_buf && err_buf_len > 0) {
             snprintf(err_buf, err_buf_len, "dlopen failed: %s", dle ? dle : "unknown error");
         }
@@ -147,6 +168,8 @@ bool archos_qemu_start(const char *framework_path,
     archos_qemu_main_loop_fn loop_fn = (archos_qemu_main_loop_fn)dlsym(handle, "qemu_main_loop");
     archos_qemu_cleanup_fn cleanup_fn = (archos_qemu_cleanup_fn)dlsym(handle, "qemu_cleanup");
     if (!init_fn || !loop_fn || !cleanup_fn) {
+        fprintf(stderr, "[ArchOS] Missing QEMU entry symbols.\n");
+        fflush(stderr);
         if (err_buf && err_buf_len > 0) {
             snprintf(err_buf, err_buf_len, "Missing QEMU entry symbols (qemu_init/qemu_main_loop/qemu_cleanup).");
         }
@@ -186,6 +209,8 @@ bool archos_qemu_start(const char *framework_path,
     int prc = pthread_create(&tid, &attr, archos_qemu_thread_main, ctx);
     pthread_attr_destroy(&attr);
     if (prc != 0) {
+        fprintf(stderr, "[ArchOS] pthread_create failed (%d).\n", prc);
+        fflush(stderr);
         if (err_buf && err_buf_len > 0) {
             snprintf(err_buf, err_buf_len, "pthread_create failed (%d).", prc);
         }

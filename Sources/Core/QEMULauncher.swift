@@ -18,6 +18,11 @@ final class QEMULauncher: ObservableObject {
     private var qmpClient: QMPClient?
     private var logTask: Task<Void, Never>?
 
+    var debugLogURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("archos-boot-debug.log")
+    }
+
     func start(config: VMConfig, shareDir: URL) async throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: config.diskImageURL.path) else {
@@ -61,11 +66,15 @@ final class QEMULauncher: ObservableObject {
             "[ArchOS] Disk: \(config.diskImageURL.lastPathComponent)"
         ]
 
-        // Stream serial console log while VM boots
-        startSerialLogTail(url: config.serialLogURL)
+        // Stream serial console log & stderr log while VM boots
+        startSerialLogTail(serialURL: config.serialLogURL, stderrURL: debugLogURL)
 
         // Launch QEMU on dedicated 16 MiB stack pthread via dlopen/dlsym
-        let launchResult = Self.invokeQEMU(frameworkPath: qemuFrameworkBin.path, args: args)
+        let launchResult = Self.invokeQEMU(
+            frameworkPath: qemuFrameworkBin.path,
+            stderrLogPath: debugLogURL.path,
+            args: args
+        )
         if let errMsg = launchResult {
             logTask?.cancel()
             logTask = nil
@@ -80,7 +89,7 @@ final class QEMULauncher: ObservableObject {
         state = .running
     }
 
-    private static func invokeQEMU(frameworkPath: String, args: [String]) -> String? {
+    private static func invokeQEMU(frameworkPath: String, stderrLogPath: String, args: [String]) -> String? {
         let cArgs = args.map { strdup($0) }
         defer { cArgs.forEach { free($0) } }
         var ptrs: [UnsafePointer<CChar>?] = cArgs.map { UnsafePointer($0) }
@@ -88,9 +97,11 @@ final class QEMULauncher: ObservableObject {
 
         var errBuf = [CChar](repeating: 0, count: 512)
         let ok = frameworkPath.withCString { fwPtr in
-            ptrs.withUnsafeBufferPointer { argvBuf in
-                errBuf.withUnsafeMutableBufferPointer { errPtr in
-                    archos_qemu_start(fwPtr, Int32(args.count), argvBuf.baseAddress, errPtr.baseAddress, errPtr.count)
+            stderrLogPath.withCString { logPtr in
+                ptrs.withUnsafeBufferPointer { argvBuf in
+                    errBuf.withUnsafeMutableBufferPointer { errPtr in
+                        archos_qemu_start(fwPtr, logPtr, Int32(args.count), argvBuf.baseAddress, errPtr.baseAddress, errPtr.count)
+                    }
                 }
             }
         }
@@ -125,15 +136,20 @@ final class QEMULauncher: ObservableObject {
         state = .stopped
     }
 
-    private func startSerialLogTail(url: URL) {
+    private func startSerialLogTail(serialURL: URL, stderrURL: URL) {
         logTask?.cancel()
         logTask = Task { [weak self] in
             while !Task.isCancelled {
-                if let text = try? String(contentsOf: url, encoding: .utf8) {
-                    let lines = text.split(separator: "\n").suffix(40).map(String.init)
-                    await MainActor.run {
-                        if !lines.isEmpty { self?.consoleTail = lines }
-                    }
+                var merged: [String] = []
+                if let errText = try? String(contentsOf: stderrURL, encoding: .utf8) {
+                    merged.append(contentsOf: errText.split(separator: "\n").suffix(15).map(String.init))
+                }
+                if let text = try? String(contentsOf: serialURL, encoding: .utf8) {
+                    merged.append(contentsOf: text.split(separator: "\n").suffix(25).map(String.init))
+                }
+                if !merged.isEmpty {
+                    let snapshot = merged
+                    await MainActor.run { self?.consoleTail = snapshot }
                 }
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
