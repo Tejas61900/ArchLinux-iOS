@@ -14,6 +14,8 @@ struct ReleaseManifest: Codable, Equatable {
     let compressedSha256: String
     let uncompressedSha256: String
     let builtAt: String
+    let rootfsHash: String?
+    let imageReleaseTag: String?
 }
 
 enum ImagePhase: Equatable {
@@ -25,6 +27,21 @@ enum ImagePhase: Equatable {
     case verifyingDisk(progress: Double)
     case ready(version: String)
     case failed(String)
+}
+
+private struct GitHubReleaseRecord: Decodable {
+    struct Asset: Decodable {
+        let name: String
+        let browserDownloadURL: String
+
+        enum CodingKeys: String, CodingKey {
+            case name
+            case browserDownloadURL = "browser_download_url"
+        }
+    }
+
+    let draft: Bool
+    let assets: [Asset]
 }
 
 @MainActor
@@ -66,6 +83,10 @@ final class ImageManager: NSObject, ObservableObject {
         vmDirectoryURL.appendingPathComponent(".download.resume")
     }
 
+    var resumeShaURL: URL {
+        vmDirectoryURL.appendingPathComponent(".download.resume.sha256")
+    }
+
     override init() {
         super.init()
         ensureSandboxLayout()
@@ -102,6 +123,36 @@ final class ImageManager: NSObject, ObservableObject {
         return values?.volumeAvailableCapacityForImportantUsage ?? 0
     }
 
+    func startInstall(source: ReleaseSourceConfig) async {
+        phase = .checkingStorage
+        ensureSandboxLayout()
+
+        let freeBytes = availableStorageBytes()
+        if freeBytes < Self.minimumFreeStorageBytes {
+            let freeGB = Double(freeBytes) / 1_073_741_824.0
+            phase = .failed(String(format: "Low storage: %.2f GB free, requires at least 3.00 GB.", freeGB))
+            return
+        }
+
+        // 1. Try ordered direct release pairs (custom, archglass-image-latest, latest)
+        for pair in source.candidateAssetPairs {
+            if let manifest = await fetchValidManifest(from: pair.manifest) {
+                beginDownload(manifest: manifest, imageRemoteURL: pair.image, freeBytes: freeBytes)
+                return
+            }
+        }
+
+        // 2. Fallback: scan recent non-draft GitHub releases for the newest cached image release
+        if let apiURL = source.releasesAPIURL,
+           let discovered = await discoverLatestCachedImageRelease(apiURL: apiURL),
+           let manifest = await fetchValidManifest(from: discovered.manifest) {
+            beginDownload(manifest: manifest, imageRemoteURL: discovered.image, freeBytes: freeBytes)
+            return
+        }
+
+        phase = .failed("Could not locate a published ArchGlass image release. Check your connection and retry.")
+    }
+
     func startInstall(manifestRemoteURL: URL, imageRemoteURL: URL) async {
         phase = .checkingStorage
         ensureSandboxLayout()
@@ -113,33 +164,80 @@ final class ImageManager: NSObject, ObservableObject {
             return
         }
 
+        guard let manifest = await fetchValidManifest(from: manifestRemoteURL) else {
+            phase = .failed("Failed to fetch release manifest.")
+            return
+        }
+        beginDownload(manifest: manifest, imageRemoteURL: imageRemoteURL, freeBytes: freeBytes)
+    }
+
+    private func fetchValidManifest(from url: URL) async -> ReleaseManifest? {
+        guard url.scheme?.lowercased() == "https" else { return nil }
         do {
-            let (data, response) = try await URLSession.shared.data(from: manifestRemoteURL)
+            let (data, response) = try await URLSession.shared.data(from: url)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                phase = .failed("Failed to fetch release manifest.")
-                return
+                return nil
             }
             let manifest = try JSONDecoder().decode(ReleaseManifest.self, from: data)
-            let required = manifest.compressedSizeBytes + manifest.uncompressedSizeBytes + (512 * 1024 * 1024)
-            if freeBytes < required {
-                let reqGB = Double(required) / 1_073_741_824.0
-                phase = .failed(String(format: "Need %.2f GB free to extract ArchOS image.", reqGB))
-                return
-            }
-
-            verifiedManifest = manifest
-            downloadStartTime = .now
-
-            if let resumeData = try? Data(contentsOf: resumeDataURL) {
-                downloadTask = session.downloadTask(withResumeData: resumeData)
-            } else {
-                downloadTask = session.downloadTask(with: imageRemoteURL)
-            }
-            downloadTask?.resume()
-            phase = .downloading(progress: 0, speedMBps: 0, etaSeconds: 0)
+            guard manifest.imageFile == ReleaseSourceConfig.imageAssetFilename else { return nil }
+            return manifest
         } catch {
-            phase = .failed("Download setup error: \(error.localizedDescription)")
+            return nil
         }
+    }
+
+    private func discoverLatestCachedImageRelease(apiURL: URL) async -> (manifest: URL, image: URL)? {
+        var req = URLRequest(url: apiURL)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            let releases = try JSONDecoder().decode([GitHubReleaseRecord].self, from: data)
+            for release in releases where !release.draft {
+                guard let mAsset = release.assets.first(where: { $0.name == ReleaseSourceConfig.manifestAssetFilename }),
+                      let imgAsset = release.assets.first(where: { $0.name == ReleaseSourceConfig.imageAssetFilename }),
+                      let mURL = URL(string: mAsset.browserDownloadURL),
+                      let imgURL = URL(string: imgAsset.browserDownloadURL),
+                      mURL.scheme?.lowercased() == "https",
+                      imgURL.scheme?.lowercased() == "https" else {
+                    continue
+                }
+                return (manifest: mURL, image: imgURL)
+            }
+            return nil
+        } catch {
+            return nil
+        }
+    }
+
+    private func beginDownload(manifest: ReleaseManifest, imageRemoteURL: URL, freeBytes: Int64) {
+        let required = manifest.compressedSizeBytes + manifest.uncompressedSizeBytes + (512 * 1024 * 1024)
+        if freeBytes < required {
+            let reqGB = Double(required) / 1_073_741_824.0
+            phase = .failed(String(format: "Need %.2f GB free to extract ArchOS image.", reqGB))
+            return
+        }
+
+        // Discard stale resume data if the target archive SHA-256 changed
+        let savedSha = (try? String(contentsOf: resumeShaURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if savedSha?.lowercased() != manifest.compressedSha256.lowercased() {
+            try? FileManager.default.removeItem(at: resumeDataURL)
+            try? FileManager.default.removeItem(at: resumeShaURL)
+        }
+
+        verifiedManifest = manifest
+        downloadStartTime = .now
+
+        if let resumeData = try? Data(contentsOf: resumeDataURL) {
+            downloadTask = session.downloadTask(withResumeData: resumeData)
+        } else {
+            downloadTask = session.downloadTask(with: imageRemoteURL)
+        }
+        downloadTask?.resume()
+        phase = .downloading(progress: 0, speedMBps: 0, etaSeconds: 0)
     }
 
     func verifyImageBeforeBoot() async -> Bool {
@@ -313,6 +411,7 @@ extension ImageManager: URLSessionDownloadDelegate {
                 try manifestData.write(to: self.manifestURL, options: .atomic)
                 self.excludeFromBackup(self.manifestURL)
                 try? FileManager.default.removeItem(at: self.resumeDataURL)
+                try? FileManager.default.removeItem(at: self.resumeShaURL)
                 self.phase = .ready(version: manifest.version)
             } catch {
                 try? FileManager.default.removeItem(at: tempArchive)
@@ -328,6 +427,9 @@ extension ImageManager: URLSessionDownloadDelegate {
         Task { @MainActor in
             if let resume {
                 try? resume.write(to: self.resumeDataURL, options: .atomic)
+                if let sha = self.verifiedManifest?.compressedSha256 {
+                    try? sha.write(to: self.resumeShaURL, atomically: true, encoding: .utf8)
+                }
                 self.phase = .failed("Download paused: \(error.localizedDescription)")
             } else {
                 self.phase = .failed("Download failed: \(error.localizedDescription)")

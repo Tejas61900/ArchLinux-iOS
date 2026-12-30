@@ -61,7 +61,7 @@ struct DashboardView: View {
                 Text("ArchOS-iOS")
                     .font(.title2.bold())
                     .foregroundStyle(.white)
-                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.4")-alpha · JIT-First ArchGlass Desktop")
+                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.8")-alpha · JIT-First ArchGlass Desktop")
                     .font(.caption)
                     .foregroundStyle(ArchGlassTheme.archCyan)
             }
@@ -139,10 +139,9 @@ struct DashboardView: View {
 
                 Button {
                     if !coordinator.isImageInstalled {
-                        if let manifestURL = coordinator.releaseSource.latestManifestURL,
-                           let imageURL = coordinator.releaseSource.latestImageURL {
+                        if coordinator.releaseSource.isValidOwnerRepo {
                             Task {
-                                await coordinator.imageManager.startInstall(manifestRemoteURL: manifestURL, imageRemoteURL: imageURL)
+                                await coordinator.imageManager.startInstall(source: coordinator.releaseSource)
                             }
                         }
                         return
@@ -236,11 +235,10 @@ struct DashboardView: View {
                     Text("Not downloaded yet. Requires ≥ 3.0 GB free storage (offline-ready after first download).")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.75))
-                    if let manifestURL = coordinator.releaseSource.latestManifestURL,
-                       let imageURL = coordinator.releaseSource.latestImageURL {
+                    if coordinator.releaseSource.isValidOwnerRepo {
                         Button("Download Latest ArchGlass Image") {
                             Task {
-                                await coordinator.imageManager.startInstall(manifestRemoteURL: manifestURL, imageRemoteURL: imageURL)
+                                await coordinator.imageManager.startInstall(source: coordinator.releaseSource)
                             }
                         }
                         .buttonStyle(.borderedProminent)

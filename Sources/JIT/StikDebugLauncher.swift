@@ -61,8 +61,11 @@ final class JITManager: ObservableObject {
             URLQueryItem(name: "bundle-id", value: bundleID),
             URLQueryItem(name: "pid", value: String(getpid()))
         ]
+        // UTM's bundled qemu-aarch64-softmmu.framework (QEMU 10.0.12-utm) uses brk #0x69
+        // inside _tcg_region_init, which requires StikDebug's "legacy" script rather than
+        // "universal" (universal.js rejects brk #0x69, leaves RX pages unblessed, and stays attached).
         if forceTXMScript || isTXMPresent {
-            items.append(URLQueryItem(name: "script-name", value: "universal"))
+            items.append(URLQueryItem(name: "script-name", value: "legacy"))
         }
         components.queryItems = items
         return components.url

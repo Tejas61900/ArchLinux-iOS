@@ -8,8 +8,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "0.2.7"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "0.2.8"
+    CURRENT_PROJECT_VERSION: "8"
     SWIFT_VERSION: "5.10"
     ENABLE_BITCODE: NO
     DEAD_CODE_STRIPPING: YES
@@ -49,6 +49,7 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         ArchOSReleaseRepo: ""
+        ArchOSImageReleaseTag: "archglass-image-latest"
         UILaunchScreen: {}
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true

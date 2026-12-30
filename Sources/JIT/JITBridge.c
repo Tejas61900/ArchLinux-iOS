@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,11 +96,16 @@ static void archos_free_ctx(archos_qemu_ctx_t *ctx) {
 
 static void *archos_qemu_thread_main(void *opaque) {
     archos_qemu_ctx_t *ctx = (archos_qemu_ctx_t *)opaque;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     if (ctx && ctx->qemu_init && ctx->qemu_main_loop && ctx->qemu_cleanup) {
-        fprintf(stderr, "[ArchOS] Invoking qemu_init(argc=%d)...\n", ctx->argc);
+        fprintf(stderr, "[ArchOS] Invoking qemu_init(argc=%d, cs_debugged=%d, txm=%d)...\n",
+                ctx->argc,
+                archos_is_cs_debugged() ? 1 : 0,
+                archos_is_txm_present() ? 1 : 0);
         fflush(stderr);
         int rc = ctx->qemu_init(ctx->argc, (const char **)ctx->argv, (const char **)environ);
-        fprintf(stderr, "[ArchOS] qemu_init returned %d\n", rc);
+        fprintf(stderr, "[ArchOS] qemu_init returned %d (cs_debugged=%d)\n",
+                rc, archos_is_cs_debugged() ? 1 : 0);
         fflush(stderr);
         if (rc == 0) {
             fprintf(stderr, "[ArchOS] Entering qemu_main_loop()...\n");
@@ -148,6 +154,7 @@ bool archos_qemu_start(const char *framework_path,
     if (stderr_log_path && stderr_log_path[0] != '\0') {
         int fd = open(stderr_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
+            dup2(fd, STDOUT_FILENO);
             dup2(fd, STDERR_FILENO);
             close(fd);
             fprintf(stderr, "[ArchOS] Starting QEMU runtime: %s\n", framework_path);
@@ -158,7 +165,7 @@ bool archos_qemu_start(const char *framework_path,
         }
     }
 
-    void *handle = dlopen(framework_path, RTLD_LOCAL);
+    void *handle = dlopen(framework_path, RTLD_LOCAL | RTLD_LAZY | RTLD_FIRST);
     if (!handle) {
         const char *dle = dlerror();
         fprintf(stderr, "[ArchOS] dlopen failed: %s\n", dle ? dle : "unknown error");

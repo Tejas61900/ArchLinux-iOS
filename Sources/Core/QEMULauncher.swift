@@ -67,8 +67,12 @@ final class QEMULauncher: ObservableObject {
             "[ArchOS] Disk: \(config.diskImageURL.lastPathComponent)"
         ]
 
+        // Wire QMP socket client before starting log tail so live QMP diagnostics can run
+        let qmp = QMPClient(socketURL: config.qmpSocketURL)
+        self.qmpClient = qmp
+
         // Stream serial console log & stderr log while VM boots
-        startSerialLogTail(serialURL: config.serialLogURL, stderrURL: debugLogURL)
+        startSerialLogTail(serialURL: config.serialLogURL, stderrURL: debugLogURL, qmp: qmp)
 
         // Launch QEMU on dedicated 16 MiB stack pthread via dlopen/dlsym
         let launchResult = Self.invokeQEMU(
@@ -79,14 +83,12 @@ final class QEMULauncher: ObservableObject {
         if let errMsg = launchResult {
             logTask?.cancel()
             logTask = nil
+            self.qmpClient = nil
             consoleTail.append("[ArchOS] Launch error: \(errMsg)")
             state = .error(errMsg)
             return
         }
 
-        // Wire QMP socket client for pause/resume/snapshot/quit lifecycle
-        let qmp = QMPClient(socketURL: config.qmpSocketURL)
-        self.qmpClient = qmp
         state = .running
     }
 
@@ -111,14 +113,32 @@ final class QEMULauncher: ObservableObject {
 
     func pause() async {
         guard state == .running else { return }
-        try? await qmpClient?.pauseVM()
-        state = .paused
+        if let qmp = qmpClient {
+            do {
+                try await qmp.pauseVM()
+                state = .paused
+            } catch {
+                fputs("[ArchOS][QMP] pauseVM failed: \(error)\n", stderr)
+                fflush(stderr)
+            }
+        } else {
+            state = .paused
+        }
     }
 
     func resume() async {
         guard state == .paused else { return }
-        try? await qmpClient?.resumeVM()
-        state = .running
+        if let qmp = qmpClient {
+            do {
+                try await qmp.resumeVM()
+                state = .running
+            } catch {
+                fputs("[ArchOS][QMP] resumeVM failed: \(error)\n", stderr)
+                fflush(stderr)
+            }
+        } else {
+            state = .running
+        }
     }
 
     func saveQuickSnapshot() async throws {
@@ -137,10 +157,11 @@ final class QEMULauncher: ObservableObject {
         state = .stopped
     }
 
-    private func startSerialLogTail(serialURL: URL, stderrURL: URL) {
+    private func startSerialLogTail(serialURL: URL, stderrURL: URL, qmp: QMPClient) {
         logTask?.cancel()
         logTask = Task { [weak self] in
             var ticksWithoutSerial = 0
+            var lastQMPDiagLine: String? = nil
             while !Task.isCancelled {
                 var merged: [String] = []
                 if let errData = try? Data(contentsOf: stderrURL), !errData.isEmpty {
@@ -163,6 +184,29 @@ final class QEMULauncher: ObservableObject {
                     if ticksWithoutSerial >= 10 {
                         let running = archos_qemu_is_running()
                         merged.append("[ArchOS] serial=0B · qemu_running=\(running) · waiting for UEFI...")
+                        if (ticksWithoutSerial - 10) % 4 == 0 {
+                            do {
+                                let status = try await qmp.queryStatus()
+                                let cpus = try await qmp.queryCPUsFast()
+                                let line = "[ArchOS][QMP] status=\(status.status) running=\(status.running) cpus=\(cpus.count)"
+                                if line != lastQMPDiagLine {
+                                    fputs("\(line)\n", stderr)
+                                    fflush(stderr)
+                                    lastQMPDiagLine = line
+                                }
+                                merged.append(line)
+                            } catch {
+                                let line = "[ArchOS][QMP] probe error: \(error)"
+                                if line != lastQMPDiagLine {
+                                    fputs("\(line)\n", stderr)
+                                    fflush(stderr)
+                                    lastQMPDiagLine = line
+                                }
+                                merged.append(line)
+                            }
+                        } else if let cached = lastQMPDiagLine {
+                            merged.append(cached)
+                        }
                     }
                 }
                 if !merged.isEmpty {

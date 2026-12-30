@@ -8,6 +8,12 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      force_rebuild_image:
+        description: "Force rebuilding ArchOS-ARM64.qcow2.xz even if rootfs/ is unchanged"
+        type: boolean
+        default: false
+        required: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -42,6 +48,10 @@ jobs:
     needs: lint-and-audit
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    outputs:
+      cache_hit: ${{ steps.imgcache.outputs.cache_hit }}
+      rootfs_hash: ${{ steps.imgcache.outputs.rootfs_hash }}
+      image_tag: ${{ steps.imgcache.outputs.image_tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -52,7 +62,59 @@ jobs:
           if [[ "$VERSION" != v* ]]; then VERSION="v0.2.0-alpha-${GITHUB_SHA::7}"; fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Check cached ArchGlass image release
+        id: imgcache
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.force_rebuild_image || false }}
+          IMAGE_TAG: archglass-image-latest
+          SEED_TAG: v0.2.7-alpha
+          SEED_ROOTFS_HASH: b54927997789cb172127a68fdc5284fac3583569394057840516e22d2cf3ec77
+        run: |
+          set -euo pipefail
+          ROOTFS_HASH=$(git ls-files -s rootfs/ | sha256sum | awk '{print $1}')
+          echo "rootfs_hash=$ROOTFS_HASH" >> "$GITHUB_OUTPUT"
+
+          has_required_assets() {
+            local tag="$1"
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '[.assets[].name]' 2>/dev/null | \
+              jq -e 'index("ArchOS-ARM64.qcow2.xz") != null and index("manifest.json") != null and index("SHA256SUMS.txt") != null' >/dev/null 2>&1
+          }
+
+          if [[ "$FORCE_REBUILD" == "true" ]]; then
+            echo "force_rebuild_image=true — bypassing cached image check"
+            echo "cache_hit=false" >> "$GITHUB_OUTPUT"
+            echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if has_required_assets "$IMAGE_TAG"; then
+            rm -rf /tmp/imgcache && mkdir -p /tmp/imgcache
+            if gh release download "$IMAGE_TAG" --repo "$GITHUB_REPOSITORY" -p manifest.json -D /tmp/imgcache 2>/dev/null; then
+              CACHED_HASH=$(jq -r '.rootfsHash // empty' /tmp/imgcache/manifest.json)
+              if [[ "$CACHED_HASH" == "$ROOTFS_HASH" ]]; then
+                echo "CACHE HIT — $IMAGE_TAG matches rootfs_hash=$ROOTFS_HASH (skipping image build)"
+                echo "cache_hit=true" >> "$GITHUB_OUTPUT"
+                echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+
+          if [[ "$ROOTFS_HASH" == "$SEED_ROOTFS_HASH" ]] && has_required_assets "$SEED_TAG"; then
+            echo "SEED CACHE HIT — $SEED_TAG matches rootfs_hash=$ROOTFS_HASH (skipping image build)"
+            echo "cache_hit=true" >> "$GITHUB_OUTPUT"
+            echo "image_tag=$SEED_TAG" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "CACHE MISS — rebuilding ArchOS-ARM64.qcow2.xz for rootfs_hash=$ROOTFS_HASH"
+          echo "cache_hit=false" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+
       - name: Cache Arch Linux ARM tarball
+        if: steps.imgcache.outputs.cache_hit != 'true'
         uses: actions/cache@v4
         with:
           path: .cache/arch-rootfs
@@ -61,6 +123,7 @@ jobs:
             archarm-rootfs-v0.2-
 
       - name: Install QEMU & Arch image tooling
+        if: steps.imgcache.outputs.cache_hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -69,6 +132,7 @@ jobs:
             xz-utils jq curl unzip netcat-openbsd
 
       - name: Register aarch64 binfmt
+        if: steps.imgcache.outputs.cache_hit != 'true'
         run: |
           sudo systemctl restart systemd-binfmt || true
           if command -v update-binfmts >/dev/null 2>&1; then
@@ -77,6 +141,7 @@ jobs:
           ls -la /proc/sys/fs/binfmt_misc/ || true
 
       - name: Build ArchOS-ARM64.qcow2
+        if: steps.imgcache.outputs.cache_hit != 'true'
         run: |
           mkdir -p .cache/arch-rootfs dist
           sudo ARCH_TARBALL_PATH=".cache/arch-rootfs/ArchLinuxARM-aarch64-latest.tar.gz" \
@@ -84,6 +149,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" dist .cache/arch-rootfs
 
       - name: Headless QEMU boot & TigerVNC + ArchGlass Desktop smoke test
+        if: steps.imgcache.outputs.cache_hit != 'true'
         run: |
           set -euo pipefail
           qemu-system-aarch64 \
@@ -145,15 +211,22 @@ jobs:
           echo "GATE 2 PASS — RFB banner + xfwm4/polybar/plank clean"
 
       - name: Compress to .xz (LZMA2 for Apple COMPRESSION_LZMA)
+        if: steps.imgcache.outputs.cache_hit != 'true'
         run: xz -T0 -6 --format=xz --check=crc64 -k -c dist/ArchOS-ARM64.qcow2 > dist/ArchOS-ARM64.qcow2.xz
 
       - name: Enforce GitHub Releases < 2 GiB single-file limit
+        if: steps.imgcache.outputs.cache_hit != 'true'
         run: |
           SIZE=$(stat -c%s dist/ArchOS-ARM64.qcow2.xz)
           MAX=$((2 * 1024 * 1024 * 1024))
           test "$SIZE" -lt "$MAX"
 
       - name: Generate SHA256SUMS.txt & manifest.json
+        if: steps.imgcache.outputs.cache_hit != 'true'
+        env:
+          IMG_VERSION: ${{ steps.meta.outputs.version }}
+          ROOTFS_HASH: ${{ steps.imgcache.outputs.rootfs_hash }}
+          IMAGE_TAG: ${{ steps.imgcache.outputs.image_tag }}
         run: |
           RAW_SHA=$(sha256sum dist/ArchOS-ARM64.qcow2 | awk '{print $1}')
           XZ_SHA=$(sha256sum dist/ArchOS-ARM64.qcow2.xz | awk '{print $1}')
@@ -166,11 +239,13 @@ jobs:
           } > dist/SHA256SUMS.txt
 
           jq -n \
-            --arg version "${{ steps.meta.outputs.version }}" \
+            --arg version "$IMG_VERSION" \
             --arg file "ArchOS-ARM64.qcow2.xz" \
             --arg codec "xz" \
             --arg csha "$XZ_SHA" \
             --arg usha "$RAW_SHA" \
+            --arg rhash "$ROOTFS_HASH" \
+            --arg itag "$IMAGE_TAG" \
             --argjson cbytes "$XZ_BYTES" \
             --argjson ubytes "$RAW_BYTES" \
             '{
@@ -182,10 +257,13 @@ jobs:
               uncompressedSizeBytes: $ubytes,
               compressedSha256: $csha,
               uncompressedSha256: $usha,
+              rootfsHash: $rhash,
+              imageReleaseTag: $itag,
               builtAt: (now | todateiso8601)
             }' > dist/manifest.json
 
-      - uses: actions/upload-artifact@v4
+      - if: steps.imgcache.outputs.cache_hit != 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: archos-image
           path: |
@@ -215,10 +293,12 @@ jobs:
       - name: Generate ArchOS.xcodeproj
         run: xcodegen generate
 
-      - name: Inject GITHUB_REPOSITORY into Config/Info.plist (ArchOSReleaseRepo)
+      - name: Inject GITHUB_REPOSITORY & Image Release Tag into Config/Info.plist
         run: |
           /usr/libexec/PlistBuddy -c "Delete :ArchOSReleaseRepo" Config/Info.plist 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :ArchOSReleaseRepo string ${GITHUB_REPOSITORY}" Config/Info.plist
+          /usr/libexec/PlistBuddy -c "Delete :ArchOSImageReleaseTag" Config/Info.plist 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :ArchOSImageReleaseTag string archglass-image-latest" Config/Info.plist
           if /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:NSAllowsArbitraryLoads" Config/Info.plist 2>/dev/null | grep -qi "true"; then
             echo "::error::NSAllowsArbitraryLoads must be false"
             exit 1
@@ -320,23 +400,53 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: archos-image
-          path: dist/
-      - uses: actions/download-artifact@v4
-        with:
           name: archos-ipa
           path: dist/
-      - name: Merge checksums & upload Release assets
+
+      - name: Download newly built ArchGlass image artifact (on cache miss)
+        if: needs.build-image.outputs.cache_hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: archos-image
+          path: dist/image/
+
+      - name: Publish rolling cached ArchGlass image release (when rebuilt)
+        if: needs.build-image.outputs.cache_hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          IMAGE_TAG: ${{ needs.build-image.outputs.image_tag }}
+          ROOTFS_HASH: ${{ needs.build-image.outputs.rootfs_hash }}
         run: |
-          cat dist/IPA-SHA256.txt >> dist/SHA256SUMS.txt
-          rm -f dist/IPA-SHA256.txt
-          gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
-            gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}" --title "ArchOS-iOS ${{ github.ref_name }}" --generate-notes
-          gh release upload "${{ github.ref_name }}" --repo "${{ github.repository }}" \
-            dist/ArchOS-iOS.ipa \
-            dist/ArchOS-ARM64.qcow2.xz \
-            dist/manifest.json \
-            dist/SHA256SUMS.txt \
+          set -euo pipefail
+          gh release view "$IMAGE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$IMAGE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --title "ArchGlass ARM64 Image (Cached Channel)" \
+              --notes "Rolling cached ArchGlass ARM64 image built for rootfs hash \`${ROOTFS_HASH}\`."
+          gh release upload "$IMAGE_TAG" --repo "$GITHUB_REPOSITORY" \
+            dist/image/ArchOS-ARM64.qcow2.xz \
+            dist/image/manifest.json \
+            dist/image/SHA256SUMS.txt \
             --clobber
+
+      - name: Publish app IPA release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          CACHE_HIT: ${{ needs.build-image.outputs.cache_hit }}
+          IMAGE_TAG: ${{ needs.build-image.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          NOTES="ArchOS-iOS ${RELEASE_TAG} — uses cached ArchGlass ARM64 image from release \`${IMAGE_TAG}\` (cached image reused: ${CACHE_HIT})."
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ArchOS-iOS ${RELEASE_TAG}" \
+              --notes "$NOTES" \
+              --generate-notes
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            dist/ArchOS-iOS.ipa \
+            dist/IPA-SHA256.txt \
+            --clobber
+          echo "Published ${RELEASE_TAG} (IPA only; ArchGlass image source: ${IMAGE_TAG}, cache_hit=${CACHE_HIT})" >> "$GITHUB_STEP_SUMMARY"

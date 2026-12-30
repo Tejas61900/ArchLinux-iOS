@@ -46,13 +46,15 @@ struct VMConfig: Equatable {
     var portForwards: [PortForwardRule]
 
     func buildQEMUArguments(shareDir: URL) -> [String] {
-        let safeTB = min(tbCacheMB, 256)
+        // Clamp tb-size to 128 MiB on iOS 26/27 so StikDebug legacy.js (brk #0x69)
+        // finishes page-by-page RX blessing reliably without stalling (UTM #7601).
+        let safeTB = min(tbCacheMB, 128)
         let accelArg: String
         switch jitMode {
         case .jitTCG:
             accelArg = "tcg,tb-size=\(safeTB),thread=multi,split-wx=on"
         case .tciFallback:
-            accelArg = "tcg,tb-size=\(min(safeTB, 128)),thread=single"
+            accelArg = "tcg,tb-size=\(safeTB),thread=single"
         }
 
         let activeForwards = portForwards
