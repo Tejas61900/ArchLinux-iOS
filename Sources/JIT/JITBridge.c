@@ -102,8 +102,14 @@ static void *archos_qemu_thread_main(void *opaque) {
         fprintf(stderr, "[ArchOS] qemu_init returned %d\n", rc);
         fflush(stderr);
         if (rc == 0) {
-            ctx->qemu_main_loop();
+            fprintf(stderr, "[ArchOS] Entering qemu_main_loop()...\n");
+            fflush(stderr);
+            int loop_rc = ctx->qemu_main_loop();
+            fprintf(stderr, "[ArchOS] qemu_main_loop() exited (rc=%d), running qemu_cleanup()...\n", loop_rc);
+            fflush(stderr);
             ctx->qemu_cleanup();
+            fprintf(stderr, "[ArchOS] qemu_cleanup() finished.\n");
+            fflush(stderr);
         }
     }
     atomic_store(&g_qemu_running, false);

@@ -16,6 +16,7 @@ actor QMPClient {
     }
 
     func connect() throws {
+        if fd >= 0 { return }
         let path = socketURL.path
         guard path.utf8.count < 100 else { throw QMPError.socketPathTooLong }
 
@@ -47,23 +48,34 @@ actor QMPClient {
         try sendRaw("{\"execute\":\"qmp_capabilities\"}\n")
     }
 
+    private func ensureConnected() throws {
+        if fd < 0 {
+            try connect()
+        }
+    }
+
     func pauseVM() throws {
+        try ensureConnected()
         try sendRaw("{\"execute\":\"stop\"}\n")
     }
 
     func resumeVM() throws {
+        try ensureConnected()
         try sendRaw("{\"execute\":\"cont\"}\n")
     }
 
     func saveSnapshot(name: String) throws {
+        try ensureConnected()
         try sendRaw("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"savevm \(name)\"}}\n")
     }
 
     func loadSnapshot(name: String) throws {
+        try ensureConnected()
         try sendRaw("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"loadvm \(name)\"}}\n")
     }
 
     func quitVM() throws {
+        try ensureConnected()
         try sendRaw("{\"execute\":\"quit\"}\n")
     }
 
@@ -79,6 +91,9 @@ actor QMPClient {
         let written = data.withUnsafeBytes { ptr in
             Darwin.write(fd, ptr.baseAddress, ptr.count)
         }
-        if written < 0 { throw QMPError.writeFailed }
+        if written < 0 {
+            disconnect()
+            throw QMPError.writeFailed
+        }
     }
 }

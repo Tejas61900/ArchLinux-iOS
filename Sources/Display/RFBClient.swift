@@ -278,14 +278,17 @@ actor RFBClient {
                         }
                     }
 
-                    if resized && supportsContinuousUpdates {
-                        continuousUpdatesActive = true
-                        try await sendEnableContinuousUpdates(
-                            enable: true,
-                            x: 0, y: 0,
-                            w: UInt16(min(65535, framebufferWidth)),
-                            h: UInt16(min(65535, framebufferHeight))
-                        )
+                    if resized {
+                        if supportsContinuousUpdates {
+                            continuousUpdatesActive = true
+                            try await sendEnableContinuousUpdates(
+                                enable: true,
+                                x: 0, y: 0,
+                                w: UInt16(min(65535, framebufferWidth)),
+                                h: UInt16(min(65535, framebufferHeight))
+                            )
+                        }
+                        try await requestFramebufferUpdate(incremental: false)
                     }
 
                     if dirty {
@@ -341,6 +344,8 @@ actor RFBClient {
                     throw RFBError.protocolError("Unknown RFB server message \(msgType)")
                 }
             } catch {
+                fputs("[ArchOS][RFB] Receive loop ended: \(error)\n", stderr)
+                fflush(stderr)
                 isConnected = false
                 break
             }

@@ -30,21 +30,22 @@ final class QEMULauncher: ObservableObject {
             return
         }
 
-        // Resolve bundled UEFI firmware code & initialize writable per-VM NVRAM vars
+        // Resolve bundled UEFI firmware code & always refresh clean writable NVRAM vars
+        // to prevent stale/corrupt NVRAM from an unclean shutdown hanging EDK2 before serial init.
         guard fm.fileExists(atPath: config.efiCodeURL.path) else {
             state = .error("Missing UEFI firmware (edk2/AAVMF_CODE.fd) in app bundle.")
             return
         }
-        if !fm.fileExists(atPath: config.efiVarsURL.path) {
-            let bundledVars = Bundle.main.bundleURL.appendingPathComponent("edk2/AAVMF_VARS.fd")
-            if fm.fileExists(atPath: bundledVars.path) {
-                try? fm.createDirectory(at: config.efiVarsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.copyItem(at: bundledVars, to: config.efiVarsURL)
-            } else {
-                state = .error("Missing UEFI NVRAM template (edk2/AAVMF_VARS.fd) in app bundle.")
-                return
-            }
+        let bundledVars = Bundle.main.bundleURL.appendingPathComponent("edk2/AAVMF_VARS.fd")
+        guard fm.fileExists(atPath: bundledVars.path) else {
+            state = .error("Missing UEFI NVRAM template (edk2/AAVMF_VARS.fd) in app bundle.")
+            return
         }
+        try? fm.createDirectory(at: config.efiVarsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if fm.fileExists(atPath: config.efiVarsURL.path) {
+            try? fm.removeItem(at: config.efiVarsURL)
+        }
+        try fm.copyItem(at: bundledVars, to: config.efiVarsURL)
 
         // Resolve UTM-prebuilt qemu-aarch64-softmmu.framework inside app bundle
         let qemuFrameworkBin = Bundle.main.bundleURL
@@ -83,7 +84,7 @@ final class QEMULauncher: ObservableObject {
             return
         }
 
-        // Wire QMP socket client for pause/resume/snapshot lifecycle
+        // Wire QMP socket client for pause/resume/snapshot/quit lifecycle
         let qmp = QMPClient(socketURL: config.qmpSocketURL)
         self.qmpClient = qmp
         state = .running
@@ -139,13 +140,30 @@ final class QEMULauncher: ObservableObject {
     private func startSerialLogTail(serialURL: URL, stderrURL: URL) {
         logTask?.cancel()
         logTask = Task { [weak self] in
+            var ticksWithoutSerial = 0
             while !Task.isCancelled {
                 var merged: [String] = []
-                if let errText = try? String(contentsOf: stderrURL, encoding: .utf8) {
-                    merged.append(contentsOf: errText.split(separator: "\n").suffix(15).map(String.init))
+                if let errData = try? Data(contentsOf: stderrURL), !errData.isEmpty {
+                    let errText = String(decoding: errData, as: UTF8.self)
+                    merged.append(contentsOf: errText.split(whereSeparator: \.isNewline).suffix(15).map(String.init))
                 }
-                if let text = try? String(contentsOf: serialURL, encoding: .utf8) {
-                    merged.append(contentsOf: text.split(separator: "\n").suffix(25).map(String.init))
+                if let serialData = try? Data(contentsOf: serialURL), !serialData.isEmpty {
+                    ticksWithoutSerial = 0
+                    let text = String(decoding: serialData, as: UTF8.self)
+                    let lines = text
+                        .split(whereSeparator: \.isNewline)
+                        .suffix(25)
+                        .map { line -> String in
+                            String(line.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
+                        }
+                        .filter { !$0.isEmpty }
+                    merged.append(contentsOf: lines)
+                } else {
+                    ticksWithoutSerial += 1
+                    if ticksWithoutSerial >= 10 {
+                        let running = archos_qemu_is_running()
+                        merged.append("[ArchOS] serial=0B · qemu_running=\(running) · waiting for UEFI...")
+                    }
                 }
                 if !merged.isEmpty {
                     let snapshot = merged
