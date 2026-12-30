@@ -121,6 +121,11 @@ actor QMPClient {
         }
     }
 
+    func humanMonitorCommand(_ commandLine: String) throws -> String {
+        let ret = try execute("human-monitor-command", arguments: ["command-line": commandLine])
+        return (ret as? String) ?? ""
+    }
+
     func pauseVM() throws {
         _ = try execute("stop")
     }

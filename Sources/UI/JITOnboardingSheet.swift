@@ -24,7 +24,7 @@ struct JITOnboardingSheet: View {
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.white.opacity(0.75))
 
-                Toggle("Force iOS 26 TXM Universal Script", isOn: $jitManager.forceTXMScript)
+                Toggle("Force iOS 26/27 TXM Legacy Script (legacy.js)", isOn: $jitManager.forceTXMScript)
                     .font(.caption)
                     .foregroundStyle(.white)
                     .padding(.horizontal)

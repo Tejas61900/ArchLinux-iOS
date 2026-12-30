@@ -287,8 +287,19 @@ jobs:
           fi
           xcodebuild -version
 
-      - name: Install XcodeGen
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+      - name: Install XcodeGen (prebuilt release)
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            rm -rf /tmp/xcodegen && mkdir -p /tmp/xcodegen
+            if curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip; then
+              unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+              (cd /tmp/xcodegen/xcodegen && ./install.sh)
+            else
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+            fi
+          fi
+          xcodegen --version
 
       - name: Generate ArchOS.xcodeproj
         run: xcodegen generate
@@ -319,22 +330,34 @@ jobs:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             clean build
 
+      - name: Cache UTM QEMU runtime & EDK2 firmware
+        id: utmcache
+        uses: actions/cache@v4
+        with:
+          path: .cache/utm-v5.0.9-2
+          key: utm-runtime-v5.0.9-2-v1
+
       - name: Bundle UTM prebuilt QEMU aarch64 runtime & EDK2 firmware
         run: |
           set -euo pipefail
           UTM_VERSION="v5.0.9-2"
           UTM_URL="https://github.com/utmapp/UTM/releases/download/${UTM_VERSION}/UTM.ipa"
-          mkdir -p /tmp/utm-extract dist/Payload
+          CACHE_DIR=".cache/utm-${UTM_VERSION}"
+          mkdir -p dist/Payload
           cp -R build/DerivedData/Build/Products/Release-iphoneos/ArchOS.app dist/Payload/
-          curl -fsSL -o /tmp/UTM.ipa "${UTM_URL}"
-          unzip -q /tmp/UTM.ipa "Payload/UTM.app/Frameworks/*" "Payload/UTM.app/qemu/edk2-aarch64-code.fd" "Payload/UTM.app/qemu/edk2-arm-vars.fd" "Payload/UTM.app/qemu/efi-virtio.rom" -d /tmp/utm-extract
 
-          python3 - << 'PYEOF'
+          if [ ! -d "${CACHE_DIR}/Frameworks/qemu-aarch64-softmmu.framework" ]; then
+            rm -rf /tmp/utm-extract "${CACHE_DIR}"
+            mkdir -p /tmp/utm-extract "${CACHE_DIR}/Frameworks" "${CACHE_DIR}/edk2" "${CACHE_DIR}/qemu"
+            curl -fsSL -o /tmp/UTM.ipa "${UTM_URL}"
+            unzip -q /tmp/UTM.ipa "Payload/UTM.app/Frameworks/*" "Payload/UTM.app/qemu/edk2-aarch64-code.fd" "Payload/UTM.app/qemu/edk2-arm-vars.fd" "Payload/UTM.app/qemu/efi-virtio.rom" -d /tmp/utm-extract
+
+            python3 - << 'PYEOF'
           import os, re, shutil, subprocess
           from pathlib import Path
 
           utm_fw_dir = Path("/tmp/utm-extract/Payload/UTM.app/Frameworks")
-          dst_fw_dir = Path("dist/Payload/ArchOS.app/Frameworks")
+          dst_fw_dir = Path(".cache/utm-v5.0.9-2/Frameworks")
           dst_fw_dir.mkdir(parents=True, exist_ok=True)
 
           # Walk transitive @rpath/*.framework dependencies starting from qemu-aarch64-softmmu.framework
@@ -367,18 +390,24 @@ jobs:
               if sig_dir.exists():
                   shutil.rmtree(sig_dir)
 
-          print(f"Bundled {len(visited)} frameworks:", sorted(visited))
+          print(f"Cached {len(visited)} frameworks:", sorted(visited))
           PYEOF
 
-          mkdir -p dist/Payload/ArchOS.app/edk2 dist/Payload/ArchOS.app/qemu
-          cp /tmp/utm-extract/Payload/UTM.app/qemu/edk2-aarch64-code.fd dist/Payload/ArchOS.app/edk2/AAVMF_CODE.fd
-          cp /tmp/utm-extract/Payload/UTM.app/qemu/edk2-arm-vars.fd dist/Payload/ArchOS.app/edk2/AAVMF_VARS.fd
-          cp /tmp/utm-extract/Payload/UTM.app/qemu/efi-virtio.rom dist/Payload/ArchOS.app/qemu/efi-virtio.rom
-          rm -rf /tmp/utm-extract /tmp/UTM.ipa
+            cp /tmp/utm-extract/Payload/UTM.app/qemu/edk2-aarch64-code.fd "${CACHE_DIR}/edk2/AAVMF_CODE.fd"
+            cp /tmp/utm-extract/Payload/UTM.app/qemu/edk2-arm-vars.fd "${CACHE_DIR}/edk2/AAVMF_VARS.fd"
+            cp /tmp/utm-extract/Payload/UTM.app/qemu/efi-virtio.rom "${CACHE_DIR}/qemu/efi-virtio.rom"
+            rm -rf /tmp/utm-extract /tmp/UTM.ipa
+          fi
+
+          mkdir -p dist/Payload/ArchOS.app/Frameworks dist/Payload/ArchOS.app/edk2 dist/Payload/ArchOS.app/qemu
+          cp -R "${CACHE_DIR}/Frameworks/." dist/Payload/ArchOS.app/Frameworks/
+          cp "${CACHE_DIR}/edk2/AAVMF_CODE.fd" dist/Payload/ArchOS.app/edk2/AAVMF_CODE.fd
+          cp "${CACHE_DIR}/edk2/AAVMF_VARS.fd" dist/Payload/ArchOS.app/edk2/AAVMF_VARS.fd
+          cp "${CACHE_DIR}/qemu/efi-virtio.rom" dist/Payload/ArchOS.app/qemu/efi-virtio.rom
 
       - name: Package Payload/ArchOS.app into ArchOS-iOS.ipa
         run: |
-          (cd dist && zip -r -9 ArchOS-iOS.ipa Payload)
+          (cd dist && zip -r -6 ArchOS-iOS.ipa Payload)
           ls -lh dist/ArchOS-iOS.ipa
           (cd dist && shasum -a 256 ArchOS-iOS.ipa > IPA-SHA256.txt)
 

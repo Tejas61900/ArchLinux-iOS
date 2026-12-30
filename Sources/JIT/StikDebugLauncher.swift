@@ -23,6 +23,7 @@ enum JITMode: Equatable {
 @MainActor
 final class JITManager: ObservableObject {
     @Published private(set) var isDebugged: Bool = false
+    @Published private(set) var isPTraced: Bool = false
     @Published private(set) var isTXMPresent: Bool = false
     @Published private(set) var activeMode: JITMode = .tciFallback(reason: "JIT not attached")
     @Published var forceTXMScript: Bool = false
@@ -30,6 +31,7 @@ final class JITManager: ObservableObject {
 
     func refreshStatus() {
         isDebugged = archos_is_cs_debugged()
+        isPTraced = archos_is_p_traced()
         isTXMPresent = archos_is_txm_present()
         if isDebugged {
             lastLaunchError = nil
@@ -61,11 +63,11 @@ final class JITManager: ObservableObject {
             URLQueryItem(name: "bundle-id", value: bundleID),
             URLQueryItem(name: "pid", value: String(getpid()))
         ]
-        // UTM's bundled qemu-aarch64-softmmu.framework (QEMU 10.0.12-utm) uses brk #0x69
-        // inside _tcg_region_init, which requires StikDebug's "legacy" script rather than
-        // "universal" (universal.js rejects brk #0x69, leaves RX pages unblessed, and stays attached).
-        if forceTXMScript || isTXMPresent {
-            items.append(URLQueryItem(name: "script-name", value: "legacy"))
+        // UTM's bundled qemu-aarch64-softmmu.framework (QEMU 10.0.12-utm) triggers brk #0x69
+        // inside _tcg_region_init when iOS >= 26 and P_TRACED == 1, which requires StikDebug's
+        // "legacy.js" script rather than "universal.js" (universal.js rejects brk #0x69).
+        if forceTXMScript || isTXMPresent || archos_is_txm_present() {
+            items.append(URLQueryItem(name: "script-name", value: "legacy.js"))
         }
         components.queryItems = items
         return components.url
@@ -73,6 +75,7 @@ final class JITManager: ObservableObject {
 
     func requestEnableJIT(completion: ((Bool) -> Void)? = nil) {
         lastLaunchError = nil
+        refreshStatus()
         let targetScheme = preferredScheme ?? "stikdebug"
         guard let primaryURL = makeEnableJITURL(scheme: targetScheme) else {
             lastLaunchError = "Could not determine app bundle ID for StikDebug."

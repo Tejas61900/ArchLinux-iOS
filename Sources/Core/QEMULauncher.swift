@@ -150,11 +150,30 @@ final class QEMULauncher: ObservableObject {
     }
 
     func stop() async {
-        try? await qmpClient?.quitVM()
-        await qmpClient?.disconnect()
+        // Cancel QMP polling before sending quit so shutdown does not race with probe reads
         logTask?.cancel()
         logTask = nil
+        try? await qmpClient?.quitVM()
+        await qmpClient?.disconnect()
         state = .stopped
+    }
+
+    private static func summarizeHMP(jitText: String, regText: String) -> String {
+        var parts: [String] = []
+        for rawLine in jitText.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("TB count") || line.hasPrefix("TB phys") || line.hasPrefix("gen code size") {
+                parts.append(line.replacingOccurrences(of: "  +", with: " ", options: .regularExpression))
+            }
+        }
+        for rawLine in regText.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.contains("PC=") || line.contains("PSTATE=") {
+                parts.append(line.replacingOccurrences(of: "  +", with: " ", options: .regularExpression))
+                break
+            }
+        }
+        return parts.isEmpty ? "hmp=empty" : parts.joined(separator: " | ")
     }
 
     private func startSerialLogTail(serialURL: URL, stderrURL: URL, qmp: QMPClient) {
@@ -162,6 +181,7 @@ final class QEMULauncher: ObservableObject {
         logTask = Task { [weak self] in
             var ticksWithoutSerial = 0
             var lastQMPDiagLine: String? = nil
+            var lastHMPDiagLine: String? = nil
             while !Task.isCancelled {
                 var merged: [String] = []
                 if let errData = try? Data(contentsOf: stderrURL), !errData.isEmpty {
@@ -184,7 +204,7 @@ final class QEMULauncher: ObservableObject {
                     if ticksWithoutSerial >= 10 {
                         let running = archos_qemu_is_running()
                         merged.append("[ArchOS] serial=0B · qemu_running=\(running) · waiting for UEFI...")
-                        if (ticksWithoutSerial - 10) % 4 == 0 {
+                        if (ticksWithoutSerial - 10) % 6 == 0 {
                             do {
                                 let status = try await qmp.queryStatus()
                                 let cpus = try await qmp.queryCPUsFast()
@@ -195,6 +215,21 @@ final class QEMULauncher: ObservableObject {
                                     lastQMPDiagLine = line
                                 }
                                 merged.append(line)
+
+                                // Probe TCG TB count and guest PC via HMP to diagnose any stall decisively
+                                if (ticksWithoutSerial - 10) % 18 == 0 {
+                                    let jitOut = (try? await qmp.humanMonitorCommand("info jit")) ?? ""
+                                    let regOut = (try? await qmp.humanMonitorCommand("info registers")) ?? ""
+                                    let hmpLine = "[ArchOS][TCG] " + Self.summarizeHMP(jitText: jitOut, regText: regOut)
+                                    if hmpLine != lastHMPDiagLine {
+                                        fputs("\(hmpLine)\n", stderr)
+                                        fflush(stderr)
+                                        lastHMPDiagLine = hmpLine
+                                    }
+                                    merged.append(hmpLine)
+                                } else if let cachedHMP = lastHMPDiagLine {
+                                    merged.append(cachedHMP)
+                                }
                             } catch {
                                 let line = "[ArchOS][QMP] probe error: \(error)"
                                 if line != lastQMPDiagLine {
@@ -204,8 +239,13 @@ final class QEMULauncher: ObservableObject {
                                 }
                                 merged.append(line)
                             }
-                        } else if let cached = lastQMPDiagLine {
-                            merged.append(cached)
+                        } else {
+                            if let cached = lastQMPDiagLine {
+                                merged.append(cached)
+                            }
+                            if let cachedHMP = lastHMPDiagLine {
+                                merged.append(cachedHMP)
+                            }
                         }
                     }
                 }

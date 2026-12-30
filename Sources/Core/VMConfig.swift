@@ -69,7 +69,7 @@ struct VMConfig: Equatable {
         return [
             "qemu-system-aarch64",
             "-L", shareDir.appendingPathComponent("qemu").path,
-            "-machine", "virt,highmem=on",
+            "-machine", "virt,highmem=on,virtualization=on,gic-version=3",
             "-cpu", "cortex-a72",
             "-smp", "\(vcpuCount)",
             "-m", "\(guestRAMMB)",
@@ -82,7 +82,8 @@ struct VMConfig: Equatable {
             "-netdev", netdev,
             "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,romfile=",
             "-device", "virtio-rng-pci",
-            "-serial", "file:\(serialLogURL.path)",
+            "-chardev", "file,id=ser0,path=\(serialLogURL.path)",
+            "-serial", "chardev:ser0",
             "-qmp", "unix:\(qmpSocketURL.path),server=on,wait=off",
             "-nodefaults",
             "-no-user-config"
