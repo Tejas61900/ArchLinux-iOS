@@ -73,7 +73,7 @@ struct VMConfig: Equatable {
             "-m", "\(guestRAMMB)",
             "-accel", accelArg,
             "-drive", "if=pflash,format=raw,unit=0,readonly=on,file.locking=off,file=\(efiCodeURL.path)",
-            "-drive", "if=pflash,format=raw,unit=1,file.locking=off,file=\(efiVarsURL.path)",
+            "-drive", "if=pflash,format=qcow2,unit=1,file.locking=off,file=\(efiVarsURL.path)",
             "-drive", "if=none,id=hd0,file=\(diskImageURL.path),format=qcow2,cache=writeback,discard=unmap,file.locking=off",
             "-device", "virtio-blk-pci,drive=hd0,bootindex=1",
             "-display", "none",

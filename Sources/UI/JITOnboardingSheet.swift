@@ -3,6 +3,7 @@ import SwiftUI
 
 struct JITOnboardingSheet: View {
     @ObservedObject var jitManager: JITManager
+    let onAttachJIT: () -> Void
     let onBootTCI: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -28,9 +29,28 @@ struct JITOnboardingSheet: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal)
 
+                if let errorText = jitManager.lastLaunchError {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(ArchGlassTheme.warnAmber)
+                        Text(errorText)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.9))
+                            .multilineTextAlignment(.leading)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ArchGlassTheme.warnAmber.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
+                } else if !jitManager.isStikDebugInstalled {
+                    Text("StikDebug was not detected automatically. Tapping below will still try to launch it, or you can attach JIT manually and return to ArchOS.")
+                        .font(.caption2)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(ArchGlassTheme.warnAmber.opacity(0.9))
+                }
+
                 VStack(spacing: 12) {
                     Button {
-                        jitManager.requestEnableJIT()
+                        onAttachJIT()
                     } label: {
                         Label("Attach JIT via StikDebug", systemImage: "bolt.fill")
                             .frame(maxWidth: .infinity)
@@ -54,6 +74,11 @@ struct JITOnboardingSheet: View {
                 }
             }
             .padding(24)
+        }
+        .onChange(of: jitManager.isDebugged) { isDebugged in
+            if isDebugged {
+                dismiss()
+            }
         }
     }
 }

@@ -7,6 +7,15 @@ struct DashboardView: View {
     @State private var showJITSheet = false
     @State private var showPortsSheet = false
 
+    private var isInstallingImage: Bool {
+        switch coordinator.imageManager.phase {
+        case .checkingStorage, .downloading, .verifyingArchive, .decompressing, .verifyingDisk:
+            return true
+        default:
+            return false
+        }
+    }
+
     var body: some View {
         ZStack {
             ArchGlassTheme.background.ignoresSafeArea()
@@ -15,6 +24,9 @@ struct DashboardView: View {
                 VStack(spacing: 20) {
                     header
                     heroCard
+                    if case .error(let errMsg) = coordinator.qemuLauncher.state {
+                        bootErrorBanner(errMsg)
+                    }
                     desktopPresetCard
                     imageStatusCard
                     if !coordinator.jetsam.plan.hasIncreasedMemoryLimit && coordinator.jetsam.plan.physicalGB >= 6 {
@@ -31,9 +43,15 @@ struct DashboardView: View {
             PortForwardingSheet(rules: $coordinator.portForwards)
         }
         .sheet(isPresented: $showJITSheet) {
-            JITOnboardingSheet(jitManager: coordinator.jitManager) {
-                Task { await coordinator.bootArch(allowTCIFallback: true) }
-            }
+            JITOnboardingSheet(
+                jitManager: coordinator.jitManager,
+                onAttachJIT: {
+                    coordinator.requestJITAndAutoBoot()
+                },
+                onBootTCI: {
+                    Task { await coordinator.bootArch(allowTCIFallback: true) }
+                }
+            )
         }
     }
 
@@ -43,7 +61,7 @@ struct DashboardView: View {
                 Text("ArchOS-iOS")
                     .font(.title2.bold())
                     .foregroundStyle(.white)
-                Text("v0.2.0-alpha · JIT-First ArchGlass Desktop")
+                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.4")-alpha · JIT-First ArchGlass Desktop")
                     .font(.caption)
                     .foregroundStyle(ArchGlassTheme.archCyan)
             }
@@ -63,6 +81,20 @@ struct DashboardView: View {
                     .foregroundStyle(.white.opacity(0.85))
             }
         }
+    }
+
+    private var heroButtonTitle: String {
+        if !coordinator.isImageInstalled {
+            return isInstallingImage ? "Installing ArchGlass Image..." : "Download ArchGlass Image"
+        }
+        return coordinator.jitManager.isDebugged ? "Boot ArchGlass (JIT)" : "Attach JIT & Auto-Boot"
+    }
+
+    private var heroButtonIcon: String {
+        if !coordinator.isImageInstalled {
+            return isInstallingImage ? "arrow.triangle.2.circlepath" : "arrow.down.circle.fill"
+        }
+        return coordinator.jitManager.isDebugged ? "play.fill" : "bolt.fill"
     }
 
     private var heroCard: some View {
@@ -106,6 +138,15 @@ struct DashboardView: View {
                 }
 
                 Button {
+                    if !coordinator.isImageInstalled {
+                        if let manifestURL = coordinator.releaseSource.latestManifestURL,
+                           let imageURL = coordinator.releaseSource.latestImageURL {
+                            Task {
+                                await coordinator.imageManager.startInstall(manifestRemoteURL: manifestURL, imageRemoteURL: imageURL)
+                            }
+                        }
+                        return
+                    }
                     coordinator.jitManager.refreshStatus()
                     if coordinator.jitManager.isDebugged {
                         Task { await coordinator.bootArch(allowTCIFallback: false) }
@@ -115,23 +156,38 @@ struct DashboardView: View {
                         showJITSheet = true
                     }
                 } label: {
-                    Label(
-                        coordinator.jitManager.isDebugged ? "Boot ArchGlass (JIT)" : "Attach JIT & Auto-Boot",
-                        systemImage: coordinator.jitManager.isDebugged ? "play.fill" : "bolt.fill"
-                    )
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-                    .background(
-                        LinearGradient(
-                            colors: [ArchGlassTheme.archCyan, ArchGlassTheme.electricIndigo],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        ),
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    )
-                    .foregroundStyle(.white)
+                    Label(heroButtonTitle, systemImage: heroButtonIcon)
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(
+                            LinearGradient(
+                                colors: [ArchGlassTheme.archCyan, ArchGlassTheme.electricIndigo],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        )
+                        .foregroundStyle(.white)
                 }
+                .disabled(isInstallingImage)
+                .opacity(isInstallingImage ? 0.65 : 1.0)
+            }
+        }
+    }
+
+    private func bootErrorBanner(_ message: String) -> some View {
+        ArchGlassCard {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("VM Boot Error", systemImage: "exclamationmark.octagon.fill")
+                    .font(.caption.bold())
+                    .foregroundStyle(ArchGlassTheme.dangerCoral)
+                Text(message)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.white.opacity(0.9))
+                Text("Full log: Files → On My iPhone → ArchOS → archos-boot-debug.log")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.65))
             }
         }
     }
@@ -200,12 +256,12 @@ struct DashboardView: View {
                 case .verifyingArchive(let p), .verifyingDisk(let p):
                     ProgressView(value: p).tint(ArchGlassTheme.statusMint)
                     Text(String(format: "Verifying SHA-256 integrity (%.0f%%)...", p * 100))
-                        .font(.caption2)
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.8))
                 case .decompressing(let p, let eta):
                     ProgressView(value: p).tint(ArchGlassTheme.electricIndigo)
                     Text(String(format: "Decompressing .xz image %.0f%% · %ds left", p * 100, eta))
-                        .font(.caption2)
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.8))
                 case .ready(let version):
                     Label("Verified & Ready (\(version))", systemImage: "checkmark.seal.fill")

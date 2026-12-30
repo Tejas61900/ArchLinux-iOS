@@ -26,26 +26,36 @@ final class JITManager: ObservableObject {
     @Published private(set) var isTXMPresent: Bool = false
     @Published private(set) var activeMode: JITMode = .tciFallback(reason: "JIT not attached")
     @Published var forceTXMScript: Bool = false
+    @Published var lastLaunchError: String? = nil
 
     func refreshStatus() {
         isDebugged = archos_is_cs_debugged()
         isTXMPresent = archos_is_txm_present()
         if isDebugged {
+            lastLaunchError = nil
             activeMode = .jitTCG(txmBlessed: isTXMPresent || forceTXMScript)
         } else {
             activeMode = .tciFallback(reason: "Attach StikDebug for full-speed JIT")
         }
     }
 
-    var isStikDebugInstalled: Bool {
-        guard let url = URL(string: "stikdebug://") else { return false }
-        return UIApplication.shared.canOpenURL(url)
+    private var preferredScheme: String? {
+        for scheme in ["stikdebug", "stikjit"] {
+            if let url = URL(string: "\(scheme)://"), UIApplication.shared.canOpenURL(url) {
+                return scheme
+            }
+        }
+        return nil
     }
 
-    func makeEnableJITURL() -> URL? {
+    var isStikDebugInstalled: Bool {
+        preferredScheme != nil
+    }
+
+    func makeEnableJITURL(scheme: String? = nil) -> URL? {
         guard let bundleID = Bundle.main.bundleIdentifier else { return nil }
         var components = URLComponents()
-        components.scheme = "stikdebug"
+        components.scheme = scheme ?? preferredScheme ?? "stikdebug"
         components.host = "enable-jit"
         var items = [
             URLQueryItem(name: "bundle-id", value: bundleID),
@@ -58,10 +68,37 @@ final class JITManager: ObservableObject {
         return components.url
     }
 
-    @discardableResult
-    func requestEnableJIT() -> Bool {
-        guard let url = makeEnableJITURL() else { return false }
-        UIApplication.shared.open(url, options: [:], completionHandler: nil)
-        return true
+    func requestEnableJIT(completion: ((Bool) -> Void)? = nil) {
+        lastLaunchError = nil
+        let targetScheme = preferredScheme ?? "stikdebug"
+        guard let primaryURL = makeEnableJITURL(scheme: targetScheme) else {
+            lastLaunchError = "Could not determine app bundle ID for StikDebug."
+            completion?(false)
+            return
+        }
+        UIApplication.shared.open(primaryURL, options: [:]) { [weak self] success in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if success {
+                    completion?(true)
+                    return
+                }
+                // Fallback to legacy stikjit:// scheme if stikdebug:// failed
+                if targetScheme != "stikjit", let fallbackURL = self.makeEnableJITURL(scheme: "stikjit") {
+                    UIApplication.shared.open(fallbackURL, options: [:]) { [weak self] fallbackSuccess in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            if !fallbackSuccess {
+                                self.lastLaunchError = "StikDebug is not installed or couldn't be opened. Install StikDebug (stikdebug.xyz) or attach JIT manually from StikDebug/SideStore and return to ArchOS, or continue in No-JIT (TCI) mode below."
+                            }
+                            completion?(fallbackSuccess)
+                        }
+                    }
+                } else {
+                    self.lastLaunchError = "StikDebug is not installed or couldn't be opened. Install StikDebug (stikdebug.xyz) or attach JIT manually from StikDebug/SideStore and return to ArchOS, or continue in No-JIT (TCI) mode below."
+                    completion?(false)
+                }
+            }
+        }
     }
 }

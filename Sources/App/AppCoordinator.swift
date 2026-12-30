@@ -30,6 +30,11 @@ final class AppCoordinator: ObservableObject {
     private let pendingTimestampKey = "archos.pendingAutoBootTimestamp"
     private let autoBootTTL: TimeInterval = 120
 
+    var isImageInstalled: Bool {
+        if case .ready = imageManager.phase { return true }
+        return false
+    }
+
     init() {
         jitManager.refreshStatus()
         jetsam.refreshPlan()
@@ -46,15 +51,25 @@ final class AppCoordinator: ObservableObject {
         .store(in: &cancellables)
     }
 
-    func requestJITAndAutoBoot() {
+    func requestJITAndAutoBoot(completion: ((Bool) -> Void)? = nil) {
+        guard isImageInstalled else {
+            completion?(false)
+            return
+        }
         jitManager.refreshStatus()
         if jitManager.isDebugged {
+            completion?(true)
             Task { await bootArch(allowTCIFallback: false) }
             return
         }
         pendingAutoBootAfterJIT = true
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: pendingTimestampKey)
-        jitManager.requestEnableJIT()
+        jitManager.requestEnableJIT { [weak self] opened in
+            if !opened {
+                self?.clearPendingAutoBoot()
+            }
+            completion?(opened)
+        }
     }
 
     func handleIncomingURL(_ url: URL) {
@@ -63,6 +78,7 @@ final class AppCoordinator: ObservableObject {
     }
 
     func bootArch(allowTCIFallback: Bool) async {
+        guard isImageInstalled else { return }
         jitManager.refreshStatus()
         jetsam.refreshPlan()
         if !jitManager.isDebugged && !allowTCIFallback { return }
@@ -174,7 +190,7 @@ final class AppCoordinator: ObservableObject {
     }
 
     private func attemptPendingAutoBootIfReady() {
-        guard pendingAutoBootAfterJIT, !isInSession, !isBootingSplash else { return }
+        guard pendingAutoBootAfterJIT, isImageInstalled, !isInSession, !isBootingSplash else { return }
         let ts = UserDefaults.standard.double(forKey: pendingTimestampKey)
         if ts > 0, Date().timeIntervalSince1970 - ts > autoBootTTL {
             clearPendingAutoBoot()

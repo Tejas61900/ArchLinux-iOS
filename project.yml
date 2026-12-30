@@ -8,8 +8,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "0.2.3"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "0.2.4"
+    CURRENT_PROJECT_VERSION: "4"
     SWIFT_VERSION: "5.10"
     ENABLE_BITCODE: NO
     DEAD_CODE_STRIPPING: YES
@@ -74,6 +74,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         LSApplicationQueriesSchemes:
           - stikdebug
+          - stikjit
         NSLocalNetworkUsageDescription: "ArchOS uses the local network to communicate with StikDebug Remote Pairing for JIT acceleration and local VM bridges."
         NSBonjourServices:
           - "_remotepairing._tcp"
